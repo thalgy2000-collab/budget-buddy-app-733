@@ -3,6 +3,22 @@ import path from 'path';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
+export const DEFAULT_GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-flash-latest',
+  'gemini-2.5-flash',
+] as const;
+
+function parseGeminiModels(raw?: string): string[] {
+  if (!raw) return [...DEFAULT_GEMINI_MODELS];
+  const parsed = raw
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return parsed.length > 0 ? parsed : [...DEFAULT_GEMINI_MODELS];
+}
+
 export const config = {
   telegramToken: process.env.TELEGRAM_BOT_TOKEN || '',
   supabaseUrl: process.env.SUPABASE_URL || '',
@@ -10,6 +26,7 @@ export const config = {
   userEmail: process.env.BUDGET_USER_EMAIL || '',
   userPassword: process.env.BUDGET_USER_PASSWORD || '',
   geminiApiKey: process.env.GEMINI_API_KEY || '',
+  geminiModels: parseGeminiModels(process.env.GEMINI_MODELS),
   // Segredo compartilhado com o Google Apps Script que encaminha e-mails do Mercado Pago
   emailWebhookSecret: process.env.EMAIL_WEBHOOK_SECRET || '',
   // Chat do Telegram que recebe os lançamentos vindos de e-mail
