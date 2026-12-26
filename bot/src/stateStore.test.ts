@@ -5,10 +5,12 @@ import {
   BotStateBackend,
   PendingTransaction,
   PendingBudget,
+  PendingBatch,
   ProcessedEventSource,
   PENDING_TTL_MS,
   NOTIFICATION_DEDUP_WINDOW_MS,
   generateActionId,
+  generateBatchId,
 } from './stateStore.js';
 
 class FakeBotStateBackend implements BotStateBackend {
@@ -301,4 +303,59 @@ test('generateActionId produces 8-char hex IDs within Telegram 64-byte callback_
   const sampleUuid = '123e4567-e89b-12d3-a456-426614174000';
   const longestCallbackData = `set_budget_cat:${id}:${sampleUuid}`;
   assert.ok(Buffer.byteLength(longestCallbackData, 'utf8') <= 64);
+});
+
+test('PendingBatch survives restart, stays isolated from getPendingExpense, and deletes cleanly', async () => {
+  const now = Date.parse('2026-12-26T12:00:00.000Z');
+  const backend = new FakeBotStateBackend(() => now);
+  const store1 = new BotStateStore(() => now);
+
+  const batchId = generateBatchId();
+  assert.ok(Buffer.byteLength(`confirm_batch:${batchId}`, 'utf8') <= 64);
+
+  const batch: PendingBatch = {
+    id: batchId,
+    chatId: 12345,
+    createdAt: now,
+    items: [
+      {
+        type: 'expense',
+        title: 'Almoço',
+        amount: 35,
+        date: '2026-12-26',
+        month: '2026-12',
+        displayDate: '26/12/2026',
+        categoryId: 'cat-food',
+        categoryName: 'Alimentação',
+        explanation: 'Refeição',
+      },
+      {
+        type: 'expense',
+        title: 'Uber',
+        amount: 18,
+        date: '2026-12-26',
+        month: '2026-12',
+        displayDate: '26/12/2026',
+        categoryId: 'cat-transport',
+        categoryName: 'Transporte',
+        explanation: 'Corrida',
+      },
+    ],
+  };
+
+  await store1.savePendingBatch(backend, batch);
+
+  // Simulated restart
+  const store2 = new BotStateStore(() => now);
+  assert.equal(await store2.getPendingExpense(backend, batchId), null);
+
+  const recovered = await store2.getPendingBatch(backend, batchId);
+  assert.ok(recovered);
+  assert.equal(recovered.items.length, 2);
+  assert.equal(recovered.items[0].title, 'Almoço');
+  assert.equal(recovered.items[1].amount, 18);
+
+  await store2.deletePendingBatch(backend, batchId);
+  const store3 = new BotStateStore(() => now);
+  assert.equal(await store3.getPendingBatch(backend, batchId), null);
 });

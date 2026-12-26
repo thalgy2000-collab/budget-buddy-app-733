@@ -6,17 +6,21 @@ import {
   PROMPT_REGISTRY,
   IntentResponseSchema,
   ExtractedTransactionResponseSchema,
+  type ExtractedTransactionResponse,
   BinaryClassificationSchema,
   FinancialAnswerSchema,
+  UnifiedAnalyzeResponseSchema,
   INTENT_JSON_SCHEMA,
   EXTRACTED_TX_JSON_SCHEMA,
   BINARY_CLASSIFICATION_JSON_SCHEMA,
   FINANCIAL_ANSWER_JSON_SCHEMA,
+  UNIFIED_ANALYZE_JSON_SCHEMA,
   buildIntentPrompt,
   buildParseExpensePrompt,
   buildClassifyEmailPrompt,
   buildClassifyNotificationPrompt,
   buildAnswerQueryPrompt,
+  buildUnifiedAnalyzePrompt,
 } from './prompts.js';
 
 export interface ExtractedTransaction {
@@ -36,6 +40,16 @@ export type ExtractedExpense = ExtractedTransaction;
 export interface FinancialAnswer {
   fullText: string;
   speechText: string;
+}
+
+export interface UnifiedAnalysisResult {
+  intent: 'QUERY' | 'EXPENSE' | 'BUDGET';
+  month: string;
+  transcription: string;
+  budgetAmount?: number;
+  budgetCategoryId?: string;
+  budgetCategoryHint?: string;
+  transactions: ExtractedTransaction[];
 }
 
 export interface AiGenerateRequest {
@@ -190,6 +204,49 @@ export class AiService {
       : new Error('Nenhum modelo Gemini respondeu com sucesso.');
   }
 
+  private normalizeTransaction(
+    parsed: ExtractedTransactionResponse,
+    params: {
+      todayStr: string;
+      categories: CategoryItem[];
+      incomeCategories: CategoryItem[];
+      expenseCategories: CategoryItem[];
+    },
+  ): ExtractedTransaction {
+    const isIncome = parsed.type === 'income';
+    const targetPool = isIncome ? params.incomeCategories : params.expenseCategories;
+
+    let matchedCategory = targetPool.find((c) => c.id === parsed.categoryId);
+    if (!matchedCategory) {
+      matchedCategory =
+        targetPool[0] ||
+        params.categories.find((c) => c.id === parsed.categoryId) ||
+        params.categories[0];
+    }
+
+    const isValidDate = /^\d{4}-\d{2}-\d{2}$/.test(parsed.date);
+    const dateStr = isValidDate ? parsed.date : params.todayStr;
+    const [year, month, day] = dateStr.split('-');
+    const monthStr = `${year}-${month}`;
+    const derivedDisplayDate = `${day}/${month}/${year}`;
+    const rawAmount = Number(parsed.amount);
+    const normalizedAmount = Number.isFinite(rawAmount) ? Math.abs(rawAmount) : 0;
+
+    return {
+      type: isIncome ? 'income' : 'expense',
+      title: parsed.title.trim() || (isIncome ? 'Receita' : 'Despesa'),
+      amount: normalizedAmount,
+      date: dateStr,
+      month: isValidDate && /^\d{4}-\d{2}$/.test(parsed.month) ? parsed.month : monthStr,
+      displayDate: isValidDate && /^\d{2}\/\d{2}\/\d{4}$/.test(parsed.displayDate)
+        ? parsed.displayDate
+        : derivedDisplayDate,
+      categoryId: matchedCategory ? matchedCategory.id : (params.categories[0]?.id || ''),
+      categoryName: matchedCategory ? matchedCategory.name : (params.categories[0]?.name || 'Geral'),
+      explanation: parsed.explanation || '',
+    };
+  }
+
   async parseExpense(params: {
     textPrompt?: string;
     mediaBuffer?: Buffer;
@@ -235,37 +292,100 @@ export class AiService {
       temperature: 0.1,
     });
 
-    const isIncome = parsed.type === 'income';
-    const targetPool = isIncome ? incomeCategories : expenseCategories;
+    return this.normalizeTransaction(parsed, {
+      todayStr,
+      categories: params.categories,
+      incomeCategories,
+      expenseCategories,
+    });
+  }
 
-    let matchedCategory = targetPool.find((c) => c.id === parsed.categoryId);
-    if (!matchedCategory) {
-      matchedCategory =
-        targetPool[0] ||
-        params.categories.find((c) => c.id === parsed.categoryId) ||
-        params.categories[0];
+  /**
+   * Análise unificada em 1 única chamada ao Gemini:
+   * classifica intenção (QUERY | BUDGET | EXPENSE) e já extrai orçamento
+   * ou 1+ transações financeiras com as categorias reais do usuário.
+   */
+  async analyzeUserMessage(params: {
+    textPrompt?: string;
+    mediaBuffer?: Buffer;
+    mimeType?: string;
+    categories: CategoryItem[];
+    fallbackDate?: Date;
+  }): Promise<UnifiedAnalysisResult> {
+    const today = params.fallbackDate || new Date();
+    const todayStr = today.toISOString().split('T')[0];
+    const currentMonth = getCurrentMonth(today);
+
+    const incomeCategories = params.categories.filter((c) => c.type === 'income');
+    const expenseCategories = params.categories.filter((c) => c.type === 'expense');
+
+    const { systemInstruction, userText } = buildUnifiedAnalyzePrompt({
+      todayStr,
+      currentMonth,
+      incomeCategories,
+      expenseCategories,
+      textPrompt: params.textPrompt,
+    });
+
+    const contents: Part[] = [];
+    if (userText) {
+      contents.push({ text: userText });
+    }
+    if (params.mediaBuffer && params.mimeType) {
+      contents.push({
+        inlineData: {
+          data: params.mediaBuffer.toString('base64'),
+          mimeType: params.mimeType,
+        },
+      });
+    }
+    if (contents.length === 0) {
+      contents.push({ text: 'Analise a mensagem financeira.' });
     }
 
-    const isValidDate = /^\d{4}-\d{2}-\d{2}$/.test(parsed.date);
-    const dateStr = isValidDate ? parsed.date : todayStr;
-    const [year, month, day] = dateStr.split('-');
-    const monthStr = `${year}-${month}`;
-    const derivedDisplayDate = `${day}/${month}/${year}`;
-    const rawAmount = Number(parsed.amount);
-    const normalizedAmount = Number.isFinite(rawAmount) ? Math.abs(rawAmount) : 0;
+    const parsed = await this.generateStructured({
+      promptId: PROMPT_REGISTRY.unifiedAnalyze.id,
+      systemInstruction,
+      contents,
+      responseJsonSchema: UNIFIED_ANALYZE_JSON_SCHEMA,
+      schema: UnifiedAnalyzeResponseSchema,
+      temperature: 0.1,
+    });
+
+    const resolvedMonth = parsed.month || currentMonth;
+    const rawList = Array.isArray(parsed.transactions) ? parsed.transactions : [];
+    const normalizedAll = rawList.map((item) =>
+      this.normalizeTransaction(item, {
+        todayStr,
+        categories: params.categories,
+        incomeCategories,
+        expenseCategories,
+      })
+    );
+    const transactions =
+      normalizedAll.length > 1
+        ? normalizedAll.filter((tx) => tx.amount > 0)
+        : normalizedAll;
+
+    const matchedBudgetCat =
+      parsed.intent === 'BUDGET' && parsed.budgetCategoryId
+        ? params.categories.find((c) => c.id === parsed.budgetCategoryId)
+        : undefined;
 
     return {
-      type: isIncome ? 'income' : 'expense',
-      title: parsed.title.trim() || (isIncome ? 'Receita' : 'Despesa'),
-      amount: normalizedAmount,
-      date: dateStr,
-      month: isValidDate && /^\d{4}-\d{2}$/.test(parsed.month) ? parsed.month : monthStr,
-      displayDate: isValidDate && /^\d{2}\/\d{2}\/\d{4}$/.test(parsed.displayDate)
-        ? parsed.displayDate
-        : derivedDisplayDate,
-      categoryId: matchedCategory ? matchedCategory.id : (params.categories[0]?.id || ''),
-      categoryName: matchedCategory ? matchedCategory.name : (params.categories[0]?.name || 'Geral'),
-      explanation: parsed.explanation || '',
+      intent: parsed.intent,
+      month: resolvedMonth,
+      transcription: parsed.transcription || params.textPrompt || '',
+      budgetAmount:
+        parsed.intent === 'BUDGET' && typeof parsed.budgetAmount === 'number' && parsed.budgetAmount > 0
+          ? parsed.budgetAmount
+          : undefined,
+      budgetCategoryId: matchedBudgetCat?.id,
+      budgetCategoryHint:
+        parsed.intent === 'BUDGET'
+          ? (parsed.budgetCategoryHint || matchedBudgetCat?.name || undefined)
+          : undefined,
+      transactions: parsed.intent === 'EXPENSE' ? transactions : [],
     };
   }
 

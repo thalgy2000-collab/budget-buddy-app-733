@@ -7,6 +7,7 @@ import {
   EXTRACTED_TX_JSON_SCHEMA,
   BINARY_CLASSIFICATION_JSON_SCHEMA,
   FINANCIAL_ANSWER_JSON_SCHEMA,
+  UNIFIED_ANALYZE_JSON_SCHEMA,
   buildClassifyEmailPrompt,
 } from './prompts.js';
 import type { CategoryItem } from './supabase.js';
@@ -18,12 +19,12 @@ const SAMPLE_CATEGORIES: CategoryItem[] = [
   { id: 'exp-transport', name: 'Transporte', type: 'expense', icon: 'Car' },
 ];
 
-test('PROMPT_REGISTRY defines all 5 versioned prompts and valid JSON Schemas', () => {
+test('PROMPT_REGISTRY defines all 6 versioned prompts and valid JSON Schemas', () => {
   const entries = Object.values(PROMPT_REGISTRY);
-  assert.equal(entries.length, 5);
+  assert.equal(entries.length, 6);
   for (const meta of entries) {
-    assert.match(meta.id, /^finance_.+_v2$/);
-    assert.equal(meta.version, '2.0.0');
+    assert.match(meta.id, /^finance_.+_v[12]$/);
+    assert.ok(meta.version.length >= 5);
     assert.ok(meta.purpose.length > 10);
   }
   for (const schema of [
@@ -31,6 +32,7 @@ test('PROMPT_REGISTRY defines all 5 versioned prompts and valid JSON Schemas', (
     EXTRACTED_TX_JSON_SCHEMA,
     BINARY_CLASSIFICATION_JSON_SCHEMA,
     FINANCIAL_ANSWER_JSON_SCHEMA,
+    UNIFIED_ANALYZE_JSON_SCHEMA,
   ]) {
     assert.equal(schema.type, 'object');
     assert.ok(schema.properties && typeof schema.properties === 'object');
@@ -314,4 +316,117 @@ test('retry on 503 and fallback across models on 404 or invalid schema', async (
   const resSchema = await schemaFallbackAi.classifyEmail({ subject: 'Pix', body: 'Pix enviado R$ 20' });
   assert.equal(resSchema.isTransaction, true);
   assert.deepEqual(attemptsSchema, ['bad-schema-model', 'good-schema-model']);
+});
+
+test('analyzeUserMessage extracts 1 tx, multiple txs, BUDGET with ID, and QUERY in a single call', async () => {
+  // Single expense in 1 call
+  let calls = 0;
+  const singleAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async (req) => {
+      calls++;
+      assert.equal(req.responseJsonSchema, UNIFIED_ANALYZE_JSON_SCHEMA);
+      return JSON.stringify({
+        intent: 'EXPENSE',
+        month: '2026-12',
+        transcription: 'almoço 35',
+        transactions: [
+          {
+            type: 'expense',
+            title: 'Almoço',
+            amount: 35,
+            date: '2026-12-26',
+            month: '2026-12',
+            displayDate: '26/12/2026',
+            categoryId: 'exp-food',
+            categoryName: 'Alimentação',
+            explanation: 'Refeição.',
+          },
+        ],
+      });
+    },
+  });
+  const singleRes = await singleAi.analyzeUserMessage({
+    textPrompt: 'almoço 35',
+    categories: SAMPLE_CATEGORIES,
+    fallbackDate: new Date('2026-12-26T12:00:00.000Z'),
+  });
+  assert.equal(calls, 1);
+  assert.equal(singleRes.intent, 'EXPENSE');
+  assert.equal(singleRes.transactions.length, 1);
+  assert.equal(singleRes.transactions[0].amount, 35);
+
+  // 3 expenses in 1 single call (plus filters out 0-amount ghost item)
+  let batchCalls = 0;
+  const batchAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () => {
+      batchCalls++;
+      return JSON.stringify({
+        intent: 'EXPENSE',
+        month: '2026-12',
+        transcription: 'gastei 35 no almoço, 18 de uber e 60 na farmácia',
+        transactions: [
+          { type: 'expense', title: 'Almoço', amount: 35, date: '2026-12-26', month: '2026-12', displayDate: '26/12/2026', categoryId: 'exp-food', categoryName: 'Alimentação', explanation: 'Almoço.' },
+          { type: 'expense', title: 'Uber', amount: -18, date: '2026-12-26', month: '2026-12', displayDate: '26/12/2026', categoryId: 'exp-transport', categoryName: 'Transporte', explanation: 'Corrida.' },
+          { type: 'expense', title: 'Farmácia', amount: 60, date: 'bad-date', month: '2026-12', displayDate: '26/12/2026', categoryId: 'inc-salary', categoryName: 'Salário', explanation: 'Remédio.' },
+          { type: 'expense', title: 'Fantasma', amount: 0, date: '2026-12-26', month: '2026-12', displayDate: '26/12/2026', categoryId: 'exp-food', categoryName: 'Alimentação', explanation: 'Zero.' },
+        ],
+      });
+    },
+  });
+  const batchRes = await batchAi.analyzeUserMessage({
+    textPrompt: 'gastei 35 no almoço, 18 de uber e 60 na farmácia',
+    categories: SAMPLE_CATEGORIES,
+    fallbackDate: new Date('2026-12-26T12:00:00.000Z'),
+  });
+  assert.equal(batchCalls, 1);
+  assert.equal(batchRes.intent, 'EXPENSE');
+  assert.equal(batchRes.transactions.length, 3);
+  assert.equal(batchRes.transactions[1].amount, 18); // normalized positive
+  assert.equal(batchRes.transactions[2].date, '2026-12-26'); // fallback date
+  assert.equal(batchRes.transactions[2].categoryId, 'exp-food'); // corrected wrong-pool ID
+
+  // BUDGET with exact budgetCategoryId
+  const budgetAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () =>
+      JSON.stringify({
+        intent: 'BUDGET',
+        month: '2026-12',
+        budgetAmount: 500,
+        budgetCategoryId: 'exp-food',
+        budgetCategoryHint: 'comida',
+      }),
+  });
+  const budgetRes = await budgetAi.analyzeUserMessage({
+    textPrompt: 'quero gastar 500 com comida esse mês',
+    categories: SAMPLE_CATEGORIES,
+  });
+  assert.equal(budgetRes.intent, 'BUDGET');
+  assert.equal(budgetRes.budgetAmount, 500);
+  assert.equal(budgetRes.budgetCategoryId, 'exp-food');
+  assert.equal(budgetRes.transactions.length, 0);
+
+  // QUERY
+  const queryAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () =>
+      JSON.stringify({
+        intent: 'QUERY',
+        month: '2026-11',
+        transcription: 'quanto gastei mês passado?',
+      }),
+  });
+  const queryRes = await queryAi.analyzeUserMessage({
+    textPrompt: 'quanto gastei mês passado?',
+    categories: SAMPLE_CATEGORIES,
+  });
+  assert.equal(queryRes.intent, 'QUERY');
+  assert.equal(queryRes.month, '2026-11');
+  assert.equal(queryRes.transactions.length, 0);
 });
