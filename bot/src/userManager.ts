@@ -14,11 +14,11 @@ export class UserManager {
   private filePath: string;
   private users: Map<number, UserSession> = new Map();
   private services: Map<number, BudgetService> = new Map();
+  private adminInitPromise: Promise<void> | null = null;
 
   constructor() {
     this.filePath = path.resolve(process.cwd(), 'data', 'users.json');
     this.loadUsers();
-    this.initDefaultAdmin();
   }
 
   private loadUsers() {
@@ -50,11 +50,14 @@ export class UserManager {
   }
 
   /**
-   * Conecta automaticamente o Thalgy com o chatId dele (5750306147)
+   * Conecta automaticamente o administrador principal usando TELEGRAM_ADMIN_CHAT_ID
    */
   async initDefaultAdmin() {
-    if (config.userEmail && config.userPassword) {
-      const adminChatId = 5750306147;
+    if (!config.userEmail || !config.userPassword) return;
+    if (this.adminInitPromise) return this.adminInitPromise;
+
+    this.adminInitPromise = (async () => {
+      const adminChatId = config.adminChatId;
       if (!this.users.has(adminChatId)) {
         console.log('[UserManager] Pré-configurando conta do administrador principal...');
         await this.connectUser(adminChatId, config.userEmail, config.userPassword);
@@ -65,7 +68,11 @@ export class UserManager {
         await service.authenticateWithCredentials(config.userEmail, config.userPassword);
         this.services.set(adminChatId, service);
       }
-    }
+    })().finally(() => {
+      this.adminInitPromise = null;
+    });
+
+    return this.adminInitPromise;
   }
 
   getUser(chatId: number): UserSession | null {
@@ -119,5 +126,9 @@ export class UserManager {
 
   getAllUsers(): UserSession[] {
     return Array.from(this.users.values());
+  }
+
+  getAllActiveServices(): BudgetService[] {
+    return Array.from(this.services.values());
   }
 }
