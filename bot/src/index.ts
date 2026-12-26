@@ -2,9 +2,15 @@ import http from 'http';
 import { Bot, InlineKeyboard, InputFile } from 'grammy';
 import { config, validateConfig } from './config.js';
 import { BudgetService } from './supabase.js';
-import { AiService, ExtractedExpense } from './ai.js';
-import { TtsService, AVAILABLE_VOICES } from './tts.js';
+import { AiService } from './ai.js';
+import { TtsService, AVAILABLE_VOICES, DEFAULT_VOICE } from './tts.js';
 import { UserManager } from './userManager.js';
+import {
+  BotStateStore,
+  PendingTransaction,
+  PendingBudget,
+  generateActionId,
+} from './stateStore.js';
 
 validateConfig();
 
@@ -12,41 +18,12 @@ const bot = new Bot(config.telegramToken);
 const userManager = new UserManager();
 const aiService = new AiService();
 const ttsService = new TtsService();
+const stateStore = new BotStateStore();
 
-// Armazenamento em memória para transações pendentes de confirmação
-interface PendingTransaction extends ExtractedExpense {
-  id: string;
-  chatId: number;
-  createdAt: number;
-}
-const pendingExpenses = new Map<string, PendingTransaction>();
-
-// Armazenamento em memória para orçamentos planejados pendentes de confirmação
-interface PendingBudget {
-  id: string;
-  chatId: number;
-  categoryId: string;
-  categoryName: string;
-  amount: number;
-  month: string;
-  createdAt: number;
-}
-const pendingBudgets = new Map<string, PendingBudget>();
-
-// Limpeza de pendências antigas (> 1 hora)
+// Limpeza periódica de pendências expiradas e eventos antigos (memória + banco)
 setInterval(() => {
-  const now = Date.now();
-  for (const [id, exp] of pendingExpenses.entries()) {
-    if (now - exp.createdAt > 3600000) {
-      pendingExpenses.delete(id);
-    }
-  }
-  for (const [id, bud] of pendingBudgets.entries()) {
-    if (now - bud.createdAt > 3600000) {
-      pendingBudgets.delete(id);
-    }
-  }
-}, 600000);
+  void stateStore.cleanup(userManager.getAllActiveServices());
+}, 30 * 60 * 1000);
 
 function formatCurrency(val: number): string {
   return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(val);
@@ -170,7 +147,7 @@ async function handleBudgetIntent(
     return;
   }
 
-  const budId = Math.random().toString(36).substring(2, 9);
+  const budId = generateActionId();
   const pending: PendingBudget = {
     id: budId,
     chatId: ctx.chat.id,
@@ -180,17 +157,31 @@ async function handleBudgetIntent(
     month,
     createdAt: Date.now(),
   };
-  pendingBudgets.set(budId, pending);
+  await stateStore.savePendingBudget(budgetService, pending);
 
   const card = buildBudgetConfirmationCard(pending);
   await ctx.api.deleteMessage(ctx.chat.id, statusMsgId).catch(() => {});
   await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
 }
 
+async function resolveCallbackService(ctx: any): Promise<{ chatId: number; budgetService: BudgetService | null }> {
+  const chatId: number =
+    ctx.chat?.id ??
+    ctx.callbackQuery?.message?.chat?.id ??
+    ctx.from?.id ??
+    config.adminChatId;
+  let budgetService = userManager.getBudgetService(chatId);
+  if (!budgetService && chatId === config.adminChatId && config.userEmail && config.userPassword) {
+    await userManager.initDefaultAdmin();
+    budgetService = userManager.getBudgetService(chatId);
+  }
+  return { chatId, budgetService };
+}
+
 async function getService(ctx: any): Promise<BudgetService | null> {
   let service = userManager.getBudgetService(ctx.chat.id);
   if (!service) {
-    if (ctx.chat.id === 5750306147 && config.userEmail && config.userPassword) {
+    if (ctx.chat.id === config.adminChatId && config.userEmail && config.userPassword) {
       await userManager.initDefaultAdmin();
       service = userManager.getBudgetService(ctx.chat.id);
     }
@@ -312,13 +303,14 @@ bot.command(['conta', 'status'], async (ctx) => {
 
   const service = userManager.getBudgetService(ctx.chat.id);
   const cats = service ? service.getCategories() : [];
+  const voiceId = await stateStore.getVoice(service, ctx.chat.id, DEFAULT_VOICE);
 
   await ctx.reply(
     `👤 *Sua Conta Conectada:*\n\n` +
     `• E-mail: \`${user.email}\`\n` +
     `• Categorias no app: *${cats.length}*\n` +
     `• Conectado desde: ${new Date(user.connectedAt).toLocaleDateString('pt-BR')}\n` +
-    `• Voz atual: *${ttsService.getVoiceName()}*`,
+    `• Voz atual: *${ttsService.getVoiceName(voiceId)}*`,
     { parse_mode: 'Markdown' }
   );
 });
@@ -347,7 +339,8 @@ bot.command('categorias', async (ctx) => {
 
 // ESCOLHER VOZ
 bot.command('voz', async (ctx) => {
-  const current = ttsService.getVoice();
+  const service = userManager.getBudgetService(ctx.chat.id);
+  const current = await stateStore.getVoice(service, ctx.chat.id, DEFAULT_VOICE);
   const keyboard = new InlineKeyboard();
 
   AVAILABLE_VOICES.forEach((v) => {
@@ -358,7 +351,7 @@ bot.command('voz', async (ctx) => {
   await ctx.reply(
     `🎙️ *Escolha a voz do seu Assistente:*\n\n` +
     `Vozes neurais ultra-realistas com pronúncia natural.\n\n` +
-    `Voz atual: *${ttsService.getVoiceName()}*`,
+    `Voz atual: *${ttsService.getVoiceName(current)}*`,
     { reply_markup: keyboard, parse_mode: 'Markdown' }
   );
 });
@@ -366,14 +359,18 @@ bot.command('voz', async (ctx) => {
 // CALLBACK TROCAR VOZ
 bot.callbackQuery(/^set_voice:(.+)$/, async (ctx) => {
   const voiceId = ctx.match[1];
-  ttsService.setVoice(voiceId);
+  if (!ttsService.isValidVoice(voiceId)) {
+    return ctx.answerCallbackQuery({ text: 'Voz inválida.' }).catch(() => {});
+  }
+  const { chatId, budgetService } = await resolveCallbackService(ctx);
+  await stateStore.setVoice(budgetService, chatId, voiceId);
   await ctx.answerCallbackQuery({ text: 'Voz alterada!' }).catch(() => {});
 
-  const confirmText = `Voz alterada para ${ttsService.getVoiceName()}! A partir de agora falarei com você assim.`;
+  const confirmText = `Voz alterada para ${ttsService.getVoiceName(voiceId)}! A partir de agora falarei com você assim.`;
   await ctx.editMessageText(`✅ *${confirmText}*`, { parse_mode: 'Markdown' }).catch(() => {});
 
   try {
-    const audioBuf = await ttsService.textToSpeechBuffer('Olá! Esta é a minha nova voz no seu Budget Buddy.');
+    const audioBuf = await ttsService.textToSpeechBuffer('Olá! Esta é a minha nova voz no seu Budget Buddy.', voiceId);
     await ctx.replyWithVoice(new InputFile(audioBuf, 'demo.mp3'));
   } catch (err: any) {
     console.warn('[TTS] Erro demo:', err.message);
@@ -408,9 +405,9 @@ bot.on('message:photo', async (ctx) => {
       categories,
     });
 
-    const txId = Math.random().toString(36).substring(2, 9);
+    const txId = generateActionId();
     const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    pendingExpenses.set(txId, pending);
+    await stateStore.savePendingExpense(budgetService, pending);
 
     const card = buildConfirmationCard(pending);
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
@@ -457,9 +454,9 @@ bot.on('message:document', async (ctx) => {
       categories,
     });
 
-    const txId = Math.random().toString(36).substring(2, 9);
+    const txId = generateActionId();
     const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    pendingExpenses.set(txId, pending);
+    await stateStore.savePendingExpense(budgetService, pending);
 
     const card = buildConfirmationCard(pending);
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
@@ -530,7 +527,8 @@ bot.on(['message:voice', 'message:audio'], async (ctx) => {
 
       // Responder com áudio falado ultra direto (1-2 frases concisas)
       try {
-        const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText);
+        const voiceId = await stateStore.getVoice(budgetService, ctx.chat.id, DEFAULT_VOICE);
+        const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText, voiceId);
         await ctx.replyWithVoice(new InputFile(audioBuffer, 'resposta.mp3'));
       } catch (ttsErr: any) {
         console.warn('[TTS] Falha ao enviar áudio falado:', ttsErr.message);
@@ -552,9 +550,9 @@ bot.on(['message:voice', 'message:audio'], async (ctx) => {
       categories,
     });
 
-    const txId = Math.random().toString(36).substring(2, 9);
+    const txId = generateActionId();
     const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    pendingExpenses.set(txId, pending);
+    await stateStore.savePendingExpense(budgetService, pending);
 
     const card = buildConfirmationCard(pending);
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
@@ -615,7 +613,8 @@ bot.on('message:text', async (ctx) => {
 
       // Envia nota de voz falada ultra direta (sem enrolação)
       try {
-        const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText);
+        const voiceId = await stateStore.getVoice(budgetService, ctx.chat.id, DEFAULT_VOICE);
+        const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText, voiceId);
         await ctx.replyWithVoice(new InputFile(audioBuffer, 'resposta.mp3'));
       } catch (ttsErr: any) {
         console.warn('[TTS] Falha ao enviar áudio falado:', ttsErr.message);
@@ -636,9 +635,9 @@ bot.on('message:text', async (ctx) => {
       categories,
     });
 
-    const txId = Math.random().toString(36).substring(2, 9);
+    const txId = generateActionId();
     const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    pendingExpenses.set(txId, pending);
+    await stateStore.savePendingExpense(budgetService, pending);
 
     const card = buildConfirmationCard(pending);
     await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
@@ -659,15 +658,14 @@ bot.on('message:text', async (ctx) => {
 // CONFIRMAR GASTO / RECEITA
 bot.callbackQuery(/^confirm:(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
-  const exp = pendingExpenses.get(txId);
-
-  if (!exp) {
-    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou ou já foi confirmada.' }).catch(() => {});
-  }
-
-  const budgetService = userManager.getBudgetService(exp.chatId);
+  const { budgetService } = await resolveCallbackService(ctx);
   if (!budgetService) {
     return ctx.answerCallbackQuery({ text: 'Sua sessão expirou. Conecte-se novamente.' }).catch(() => {});
+  }
+
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
+  if (!exp) {
+    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou ou já foi confirmada.' }).catch(() => {});
   }
 
   const isIncome = exp.type === 'income';
@@ -686,7 +684,7 @@ bot.callbackQuery(/^confirm:(.+)$/, async (ctx) => {
   });
 
   if (result.success) {
-    pendingExpenses.delete(txId);
+    await stateStore.deletePendingExpense(budgetService, txId);
     const monthLabel = getMonthName(exp.month);
     const totalMonth = result.totalMonthCategory
       ? `\n📊 *Total acumulado nesta categoria no mês:* ${formatCurrency(result.totalMonthCategory)}`
@@ -712,15 +710,14 @@ bot.callbackQuery(/^confirm:(.+)$/, async (ctx) => {
 // TROCAR CATEGORIA
 bot.callbackQuery(/^change_cat:(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
-  const exp = pendingExpenses.get(txId);
-
-  if (!exp) {
-    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
-  }
-
-  const budgetService = userManager.getBudgetService(exp.chatId);
+  const { budgetService } = await resolveCallbackService(ctx);
   if (!budgetService) {
     return ctx.answerCallbackQuery({ text: 'Sessão expirada.' }).catch(() => {});
+  }
+
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
+  if (!exp) {
+    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
 
   await ctx.answerCallbackQuery().catch(() => {});
@@ -747,14 +744,13 @@ bot.callbackQuery(/^change_cat:(.+)$/, async (ctx) => {
 // ALTERNAR TIPO DE TRANSAÇÃO (Receita <-> Despesa)
 bot.callbackQuery(/^toggle_type:(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
-  const exp = pendingExpenses.get(txId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) return;
 
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
   if (!exp) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
-
-  const budgetService = userManager.getBudgetService(exp.chatId);
-  if (!budgetService) return;
 
   exp.type = exp.type === 'income' ? 'expense' : 'income';
   const newPool = budgetService.getCategories(exp.type);
@@ -762,6 +758,7 @@ bot.callbackQuery(/^toggle_type:(.+)$/, async (ctx) => {
     exp.categoryId = newPool[0].id;
     exp.categoryName = newPool[0].name;
   }
+  await stateStore.savePendingExpense(budgetService, exp);
 
   await ctx.answerCallbackQuery({ text: `Alterado para ${exp.type === 'income' ? 'Receita' : 'Despesa'}` }).catch(() => {});
   const card = buildConfirmationCard(exp);
@@ -772,20 +769,20 @@ bot.callbackQuery(/^toggle_type:(.+)$/, async (ctx) => {
 bot.callbackQuery(/^set_cat:(.+):(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
   const newCatId = ctx.match[2];
-  const exp = pendingExpenses.get(txId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) return;
 
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
   if (!exp) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
-
-  const budgetService = userManager.getBudgetService(exp.chatId);
-  if (!budgetService) return;
 
   const categories = budgetService.getCategories();
   const selected = categories.find((c) => c.id === newCatId);
   if (selected) {
     exp.categoryId = selected.id;
     exp.categoryName = selected.name;
+    await stateStore.savePendingExpense(budgetService, exp);
   }
 
   await ctx.answerCallbackQuery({ text: `Categoria alterada para: ${exp.categoryName}` }).catch(() => {});
@@ -796,8 +793,12 @@ bot.callbackQuery(/^set_cat:(.+):(.+)$/, async (ctx) => {
 // TROCAR MÊS
 bot.callbackQuery(/^change_month:(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
-  const exp = pendingExpenses.get(txId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) {
+    return ctx.answerCallbackQuery({ text: 'Sessão expirada.' }).catch(() => {});
+  }
 
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
   if (!exp) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
@@ -834,13 +835,18 @@ bot.callbackQuery(/^change_month:(.+)$/, async (ctx) => {
 bot.callbackQuery(/^set_month:(.+):(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
   const newMonth = ctx.match[2];
-  const exp = pendingExpenses.get(txId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) {
+    return ctx.answerCallbackQuery({ text: 'Sessão expirada.' }).catch(() => {});
+  }
 
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
   if (!exp) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
 
   exp.month = newMonth;
+  await stateStore.savePendingExpense(budgetService, exp);
   await ctx.answerCallbackQuery({ text: `Mês alterado para: ${getMonthName(newMonth)}` }).catch(() => {});
   const card = buildConfirmationCard(exp);
   await ctx.editMessageText(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' }).catch(() => {});
@@ -849,7 +855,8 @@ bot.callbackQuery(/^set_month:(.+):(.+)$/, async (ctx) => {
 // VOLTAR
 bot.callbackQuery(/^back:(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
-  const exp = pendingExpenses.get(txId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  const exp = await stateStore.getPendingExpense(budgetService, txId);
   if (!exp) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
@@ -861,7 +868,8 @@ bot.callbackQuery(/^back:(.+)$/, async (ctx) => {
 // CANCELAR
 bot.callbackQuery(/^cancel:(.+)$/, async (ctx) => {
   const txId = ctx.match[1];
-  pendingExpenses.delete(txId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  await stateStore.deletePendingExpense(budgetService, txId);
   await ctx.answerCallbackQuery({ text: 'Operação cancelada.' }).catch(() => {});
   await ctx.editMessageText('❌ *Operação cancelada.* Nenhuma alteração foi feita no seu sistema.', {
     parse_mode: 'Markdown',
@@ -873,15 +881,14 @@ bot.callbackQuery(/^cancel:(.+)$/, async (ctx) => {
 // CONFIRMAR ORÇAMENTO PLANEJADO
 bot.callbackQuery(/^confirm_budget:(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
-  const bud = pendingBudgets.get(budId);
-
-  if (!bud) {
-    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou ou já foi confirmada.' }).catch(() => {});
-  }
-
-  const budgetService = userManager.getBudgetService(bud.chatId);
+  const { budgetService } = await resolveCallbackService(ctx);
   if (!budgetService) {
     return ctx.answerCallbackQuery({ text: 'Sua sessão expirou. Conecte-se novamente.' }).catch(() => {});
+  }
+
+  const bud = await stateStore.getPendingBudget(budgetService, budId);
+  if (!bud) {
+    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou ou já foi confirmada.' }).catch(() => {});
   }
 
   await ctx.answerCallbackQuery({ text: 'Salvando orçamento planejado...' }).catch(() => {});
@@ -893,7 +900,7 @@ bot.callbackQuery(/^confirm_budget:(.+)$/, async (ctx) => {
   });
 
   if (result.success) {
-    pendingBudgets.delete(budId);
+    await stateStore.deletePendingBudget(budgetService, budId);
     const monthLabel = getMonthName(bud.month);
     const remainingText = result.remaining !== undefined
       ? `\n💡 *Já gasto nesta categoria:* ${formatCurrency(result.actual || 0)}\n🎯 *Restante disponível:* ${formatCurrency(result.remaining)}`
@@ -915,15 +922,14 @@ bot.callbackQuery(/^confirm_budget:(.+)$/, async (ctx) => {
 // TROCAR CATEGORIA DO ORÇAMENTO
 bot.callbackQuery(/^change_budget_cat:(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
-  const bud = pendingBudgets.get(budId);
-
-  if (!bud) {
-    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
-  }
-
-  const budgetService = userManager.getBudgetService(bud.chatId);
+  const { budgetService } = await resolveCallbackService(ctx);
   if (!budgetService) {
     return ctx.answerCallbackQuery({ text: 'Sessão expirada.' }).catch(() => {});
+  }
+
+  const bud = await stateStore.getPendingBudget(budgetService, budId);
+  if (!bud) {
+    return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
 
   await ctx.answerCallbackQuery().catch(() => {});
@@ -947,20 +953,20 @@ bot.callbackQuery(/^change_budget_cat:(.+)$/, async (ctx) => {
 bot.callbackQuery(/^set_budget_cat:(.+):(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
   const newCatId = ctx.match[2];
-  const bud = pendingBudgets.get(budId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) return;
 
+  const bud = await stateStore.getPendingBudget(budgetService, budId);
   if (!bud) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
-
-  const budgetService = userManager.getBudgetService(bud.chatId);
-  if (!budgetService) return;
 
   const categories = budgetService.getCategories();
   const selected = categories.find((c) => c.id === newCatId);
   if (selected) {
     bud.categoryId = selected.id;
     bud.categoryName = selected.name;
+    await stateStore.savePendingBudget(budgetService, bud);
   }
 
   await ctx.answerCallbackQuery({ text: `Categoria alterada para: ${bud.categoryName}` }).catch(() => {});
@@ -971,8 +977,12 @@ bot.callbackQuery(/^set_budget_cat:(.+):(.+)$/, async (ctx) => {
 // TROCAR MÊS DO ORÇAMENTO
 bot.callbackQuery(/^change_budget_month:(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
-  const bud = pendingBudgets.get(budId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) {
+    return ctx.answerCallbackQuery({ text: 'Sessão expirada.' }).catch(() => {});
+  }
 
+  const bud = await stateStore.getPendingBudget(budgetService, budId);
   if (!bud) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
@@ -1009,13 +1019,18 @@ bot.callbackQuery(/^change_budget_month:(.+)$/, async (ctx) => {
 bot.callbackQuery(/^set_budget_month:(.+):(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
   const newMonth = ctx.match[2];
-  const bud = pendingBudgets.get(budId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) {
+    return ctx.answerCallbackQuery({ text: 'Sessão expirada.' }).catch(() => {});
+  }
 
+  const bud = await stateStore.getPendingBudget(budgetService, budId);
   if (!bud) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
 
   bud.month = newMonth;
+  await stateStore.savePendingBudget(budgetService, bud);
   await ctx.answerCallbackQuery({ text: `Mês alterado para: ${getMonthName(newMonth)}` }).catch(() => {});
   const card = buildBudgetConfirmationCard(bud);
   await ctx.editMessageText(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' }).catch(() => {});
@@ -1024,7 +1039,8 @@ bot.callbackQuery(/^set_budget_month:(.+):(.+)$/, async (ctx) => {
 // VOLTAR (ORÇAMENTO)
 bot.callbackQuery(/^back_budget:(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
-  const bud = pendingBudgets.get(budId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  const bud = await stateStore.getPendingBudget(budgetService, budId);
   if (!bud) {
     return ctx.answerCallbackQuery({ text: 'Essa solicitação expirou.' }).catch(() => {});
   }
@@ -1036,7 +1052,8 @@ bot.callbackQuery(/^back_budget:(.+)$/, async (ctx) => {
 // CANCELAR ORÇAMENTO
 bot.callbackQuery(/^cancel_budget:(.+)$/, async (ctx) => {
   const budId = ctx.match[1];
-  pendingBudgets.delete(budId);
+  const { budgetService } = await resolveCallbackService(ctx);
+  await stateStore.deletePendingBudget(budgetService, budId);
   await ctx.answerCallbackQuery({ text: 'Operação cancelada.' }).catch(() => {});
   await ctx.editMessageText('❌ *Operação cancelada.* Nenhum orçamento foi definido.', {
     parse_mode: 'Markdown',
@@ -1051,9 +1068,6 @@ bot.catch((err) => {
 
 // ---------------- E-MAILS ENCAMINHADOS (MERCADO PAGO) ----------------
 
-// Evita processar o mesmo e-mail duas vezes (caso o Apps Script reenvie)
-const processedEmailIds = new Set<string>();
-
 async function handleIncomingEmail(payload: {
   messageId?: string;
   subject?: string;
@@ -1065,10 +1079,6 @@ async function handleIncomingEmail(payload: {
   const body = (payload.body || '').trim();
   const messageId = payload.messageId || '';
 
-  if (messageId && processedEmailIds.has(messageId)) {
-    return { status: 'duplicate' };
-  }
-
   const chatId = config.adminChatId;
   let budgetService = userManager.getBudgetService(chatId);
   if (!budgetService) {
@@ -1077,11 +1087,15 @@ async function handleIncomingEmail(payload: {
   }
   if (!budgetService) throw new Error('Conta do administrador não conectada ao Budget Buddy');
 
+  if (messageId && await stateStore.isEmailProcessed(budgetService, messageId)) {
+    return { status: 'duplicate' };
+  }
+
   // 1. Filtrar e-mails que não são transações (promoções, códigos, etc.)
   const classification = await aiService.classifyEmail({ subject, body });
   if (!classification.isTransaction) {
     console.log(`[Email] Ignorado: "${subject}" (${classification.reason})`);
-    if (messageId) processedEmailIds.add(messageId);
+    if (messageId) await stateStore.markEmailProcessed(budgetService, messageId);
     return { status: 'ignored', reason: classification.reason };
   }
 
@@ -1096,9 +1110,9 @@ async function handleIncomingEmail(payload: {
   });
 
   // 3. Criar pendência e enviar o cartão de confirmação no Telegram
-  const txId = Math.random().toString(36).substring(2, 9);
+  const txId = generateActionId();
   const pending: PendingTransaction = { ...extracted, id: txId, chatId, createdAt: Date.now() };
-  pendingExpenses.set(txId, pending);
+  await stateStore.savePendingExpense(budgetService, pending);
 
   const card = buildConfirmationCard(pending);
   await bot.api.sendMessage(chatId, `📧 *Novo e-mail do Mercado Pago detectado*\n_${subject}_\n\n${card.text}`, {
@@ -1109,24 +1123,12 @@ async function handleIncomingEmail(payload: {
     await bot.api.sendMessage(chatId, card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
   });
 
-  if (messageId) processedEmailIds.add(messageId);
+  if (messageId) await stateStore.markEmailProcessed(budgetService, messageId);
   console.log(`[Email] Transação enviada para confirmação: ${extracted.title} - ${extracted.amount}`);
   return { status: 'sent' };
 }
 
 // ---------------- NOTIFICAÇÕES DO CELULAR (PICPAY / BANCOS) ----------------
-
-// Evita processar notificações repetidas em um intervalo curto (10 min)
-const recentNotificationHashes = new Map<string, number>();
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [hash, time] of recentNotificationHashes.entries()) {
-    if (now - time > 60 * 60 * 1000) {
-      recentNotificationHashes.delete(hash);
-    }
-  }
-}, 30 * 60 * 1000);
 
 async function handleIncomingNotification(payload: {
   app?: string;
@@ -1142,16 +1144,6 @@ async function handleIncomingNotification(payload: {
     return { status: 'ignored', reason: 'Notificação vazia' };
   }
 
-  // Deduplicação básica baseada em texto nos últimos 10 minutos
-  const hashKey = `${app}:${notifTitle}:${notifText}`;
-  const now = Date.now();
-  if (recentNotificationHashes.has(hashKey)) {
-    const lastTime = recentNotificationHashes.get(hashKey)!;
-    if (now - lastTime < 10 * 60 * 1000) {
-      return { status: 'duplicate', reason: 'Notificação duplicada recente' };
-    }
-  }
-
   const chatId = config.adminChatId;
   let budgetService = userManager.getBudgetService(chatId);
   if (!budgetService) {
@@ -1160,11 +1152,16 @@ async function handleIncomingNotification(payload: {
   }
   if (!budgetService) throw new Error('Conta do administrador não conectada ao Budget Buddy');
 
+  // Deduplicação baseada em hash nos últimos 10 minutos (memória + Supabase)
+  if (await stateStore.isNotificationDuplicate(budgetService, app, notifTitle, notifText)) {
+    return { status: 'duplicate', reason: 'Notificação duplicada recente' };
+  }
+
   // 1. Classificar se é transação financeira real
   const classification = await aiService.classifyNotification({ app, title: notifTitle, text: notifText });
   if (!classification.isTransaction) {
     console.log(`[Notificação ${app}] Ignorada: "${notifTitle} - ${notifText}" (${classification.reason})`);
-    recentNotificationHashes.set(hashKey, now);
+    await stateStore.markNotificationProcessed(budgetService, app, notifTitle, notifText);
     return { status: 'ignored', reason: classification.reason };
   }
 
@@ -1180,9 +1177,9 @@ async function handleIncomingNotification(payload: {
   });
 
   // 3. Criar pendência e enviar cartão no Telegram
-  const txId = Math.random().toString(36).substring(2, 9);
+  const txId = generateActionId();
   const pending: PendingTransaction = { ...extracted, id: txId, chatId, createdAt: Date.now() };
-  pendingExpenses.set(txId, pending);
+  await stateStore.savePendingExpense(budgetService, pending);
 
   const card = buildConfirmationCard(pending);
   const appEmoji = app.toLowerCase().includes('picpay') ? '💚' : '📱';
@@ -1196,7 +1193,7 @@ async function handleIncomingNotification(payload: {
     await bot.api.sendMessage(chatId, card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
   });
 
-  recentNotificationHashes.set(hashKey, now);
+  await stateStore.markNotificationProcessed(budgetService, app, notifTitle, notifText);
   console.log(`[Notificação ${app}] Transação enviada para confirmação: ${extracted.title} - R$ ${extracted.amount}`);
   return { status: 'sent', title: extracted.title, amount: extracted.amount };
 }

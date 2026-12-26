@@ -8,12 +8,17 @@ export const AVAILABLE_VOICES = [
   { id: 'pt-BR-FabioNeural', name: '🧑 Fabio (Masculina, dinâmica)' },
 ];
 
+export const DEFAULT_VOICE = 'pt-BR-FranciscaNeural';
+
 export class TtsService {
-  private currentVoice: string = 'pt-BR-FranciscaNeural';
+  private currentVoice: string = DEFAULT_VOICE;
+
+  isValidVoice(voiceId: string): boolean {
+    return AVAILABLE_VOICES.some((v) => v.id === voiceId);
+  }
 
   setVoice(voiceId: string) {
-    const exists = AVAILABLE_VOICES.some((v) => v.id === voiceId);
-    if (exists) {
+    if (this.isValidVoice(voiceId)) {
       this.currentVoice = voiceId;
       console.log(`[TTS] Voz alterada para: ${voiceId}`);
     }
@@ -23,15 +28,17 @@ export class TtsService {
     return this.currentVoice;
   }
 
-  getVoiceName(): string {
-    const v = AVAILABLE_VOICES.find((item) => item.id === this.currentVoice);
-    return v ? v.name : this.currentVoice;
+  getVoiceName(voiceId?: string): string {
+    const targetId = voiceId || this.currentVoice;
+    const v = AVAILABLE_VOICES.find((item) => item.id === targetId);
+    return v ? v.name : targetId;
   }
 
   /**
    * Converte texto em áudio usando Vozes Neurais da Microsoft (alta fidelidade humana)
    */
-  async textToSpeechBuffer(text: string): Promise<Buffer> {
+  async textToSpeechBuffer(text: string, voiceId?: string): Promise<Buffer> {
+    const targetVoice = voiceId && this.isValidVoice(voiceId) ? voiceId : this.currentVoice;
     // 1. Limpar tags markdown, formatação e emojis para a leitura soar humana
     const cleanText = text
       .replace(/[*_~`#>]/g, '')           // remove símbolos markdown
@@ -52,7 +59,7 @@ export class TtsService {
     // 3. Tentar Voz Neural da Microsoft (Edge TTS)
     try {
       const tts = new MsEdgeTTS();
-      await tts.setMetadata(this.currentVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      await tts.setMetadata(targetVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
       const { audioStream } = tts.toStream(spokenText);
 
       const chunks: Buffer[] = [];
@@ -70,7 +77,7 @@ export class TtsService {
         return buffer;
       }
     } catch (err: any) {
-      console.warn(`[TTS] Falha ao sintetizar com Edge Neural (${this.currentVoice}): ${err.message}. Usando fallback...`);
+      console.warn(`[TTS] Falha ao sintetizar com Edge Neural (${targetVoice}): ${err.message}. Usando fallback...`);
     }
 
     // 4. Fallback secundário

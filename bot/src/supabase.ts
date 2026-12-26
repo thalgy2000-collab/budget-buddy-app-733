@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { config } from './config.js';
 import crypto from 'crypto';
+import type { BotStateBackend, ProcessedEventSource } from './stateStore.js';
 
 export interface CategoryItem {
   id: string;
@@ -15,7 +16,7 @@ export interface BudgetSubItem {
   value: number;
 }
 
-export class BudgetService {
+export class BudgetService implements BotStateBackend {
   private client: SupabaseClient;
   private userId: string | null = null;
   private email: string | null = null;
@@ -23,6 +24,32 @@ export class BudgetService {
   private lastPassword: string = '';
   private lastAuthAt: number = 0;
   private categoriesCache: CategoryItem[] = [];
+  private warnedMissingStateTables = false;
+
+  private isMissingTableError(error: any): boolean {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '');
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      msg.includes('does not exist') ||
+      msg.includes('Could not find the table')
+    );
+  }
+
+  private handleStateTableError(context: string, error: any): void {
+    if (this.isMissingTableError(error)) {
+      if (!this.warnedMissingStateTables) {
+        this.warnedMissingStateTables = true;
+        console.warn(
+          '[Supabase] Tabelas de estado do bot ainda não aplicadas no banco; operando em modo memória até a migration ser executada.'
+        );
+      }
+      return;
+    }
+    console.warn(`[Supabase] Erro de estado (${context}):`, error?.message || error);
+  }
 
   constructor(identifier?: string) {
     this.email = identifier || null;
@@ -404,5 +431,214 @@ export class BudgetService {
       },
       allCategories: allCategories || [],
     };
+  }
+
+  // ---------------- PERSISTÊNCIA DE ESTADO DO BOT ----------------
+
+  async upsertPendingAction(params: {
+    id: string;
+    chatId: number;
+    actionType: 'expense' | 'budget';
+    payload: Record<string, unknown>;
+    expiresAt: string;
+  }): Promise<boolean> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return false;
+
+    const { error } = await this.client
+      .from('bot_pending_actions')
+      .upsert(
+        {
+          id: params.id,
+          user_id: this.userId,
+          telegram_chat_id: params.chatId,
+          action_type: params.actionType,
+          payload: params.payload,
+          expires_at: params.expiresAt,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,id' }
+      );
+
+    if (error) {
+      this.handleStateTableError('upsertPendingAction', error);
+      return false;
+    }
+    return true;
+  }
+
+  async getPendingAction(params: {
+    id: string;
+    actionType: 'expense' | 'budget';
+  }): Promise<{
+    id: string;
+    chatId: number;
+    payload: Record<string, unknown>;
+    expiresAt: string;
+    createdAt: string;
+  } | null> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return null;
+
+    const { data, error } = await this.client
+      .from('bot_pending_actions')
+      .select('id, telegram_chat_id, payload, expires_at, created_at')
+      .eq('user_id', this.userId)
+      .eq('id', params.id)
+      .eq('action_type', params.actionType)
+      .maybeSingle();
+
+    if (error) {
+      this.handleStateTableError('getPendingAction', error);
+      return null;
+    }
+    if (!data) return null;
+
+    return {
+      id: data.id,
+      chatId: Number(data.telegram_chat_id),
+      payload: (data.payload || {}) as Record<string, unknown>,
+      expiresAt: data.expires_at,
+      createdAt: data.created_at,
+    };
+  }
+
+  async deletePendingAction(id: string): Promise<void> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return;
+
+    const { error } = await this.client
+      .from('bot_pending_actions')
+      .delete()
+      .eq('user_id', this.userId)
+      .eq('id', id);
+
+    if (error) {
+      this.handleStateTableError('deletePendingAction', error);
+    }
+  }
+
+  async deleteExpiredPendingActions(nowIso: string): Promise<void> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return;
+
+    const { error } = await this.client
+      .from('bot_pending_actions')
+      .delete()
+      .eq('user_id', this.userId)
+      .lt('expires_at', nowIso);
+
+    if (error) {
+      this.handleStateTableError('deleteExpiredPendingActions', error);
+    }
+  }
+
+  async getProcessedEvent(params: {
+    source: ProcessedEventSource;
+    eventKey: string;
+  }): Promise<{ createdAt: string } | null> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return null;
+
+    const { data, error } = await this.client
+      .from('bot_processed_events')
+      .select('created_at')
+      .eq('user_id', this.userId)
+      .eq('source', params.source)
+      .eq('event_key', params.eventKey)
+      .maybeSingle();
+
+    if (error) {
+      this.handleStateTableError('getProcessedEvent', error);
+      return null;
+    }
+    if (!data) return null;
+
+    return { createdAt: data.created_at };
+  }
+
+  async upsertProcessedEvent(params: {
+    source: ProcessedEventSource;
+    eventKey: string;
+    createdAt: string;
+  }): Promise<boolean> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return false;
+
+    const { error } = await this.client
+      .from('bot_processed_events')
+      .upsert(
+        {
+          user_id: this.userId,
+          source: params.source,
+          event_key: params.eventKey,
+          created_at: params.createdAt,
+        },
+        { onConflict: 'user_id,source,event_key' }
+      );
+
+    if (error) {
+      this.handleStateTableError('upsertProcessedEvent', error);
+      return false;
+    }
+    return true;
+  }
+
+  async deleteOldProcessedEvents(cutoffIso: string): Promise<void> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return;
+
+    const { error } = await this.client
+      .from('bot_processed_events')
+      .delete()
+      .eq('user_id', this.userId)
+      .lt('created_at', cutoffIso);
+
+    if (error) {
+      this.handleStateTableError('deleteOldProcessedEvents', error);
+    }
+  }
+
+  async getBotPreference(chatId: number): Promise<{ voiceId: string } | null> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return null;
+
+    const { data, error } = await this.client
+      .from('bot_preferences')
+      .select('voice_id')
+      .eq('user_id', this.userId)
+      .eq('telegram_chat_id', chatId)
+      .maybeSingle();
+
+    if (error) {
+      this.handleStateTableError('getBotPreference', error);
+      return null;
+    }
+    if (!data?.voice_id) return null;
+
+    return { voiceId: data.voice_id };
+  }
+
+  async upsertBotPreference(chatId: number, voiceId: string): Promise<boolean> {
+    const ok = await this.ensureAuthenticated();
+    if (!ok || !this.userId) return false;
+
+    const { error } = await this.client
+      .from('bot_preferences')
+      .upsert(
+        {
+          user_id: this.userId,
+          telegram_chat_id: chatId,
+          voice_id: voiceId,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,telegram_chat_id' }
+      );
+
+    if (error) {
+      this.handleStateTableError('upsertBotPreference', error);
+      return false;
+    }
+    return true;
   }
 }
