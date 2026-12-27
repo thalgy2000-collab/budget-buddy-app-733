@@ -14,6 +14,90 @@ export type Database = {
   }
   public: {
     Tables: {
+      bot_pending_actions: {
+        Row: {
+          action_type: string
+          created_at: string
+          expires_at: string
+          id: string
+          payload: NonNullable<Json>
+          telegram_chat_id: number
+          updated_at: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          action_type: string
+          created_at?: string
+          expires_at: string
+          id: string
+          payload: NonNullable<Json>
+          telegram_chat_id: number
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          action_type?: string
+          created_at?: string
+          expires_at?: string
+          id?: string
+          payload?: NonNullable<Json>
+          telegram_chat_id?: number
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
+      bot_preferences: {
+        Row: {
+          created_at: string
+          telegram_chat_id: number
+          updated_at: string
+          user_id: string
+          voice_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          telegram_chat_id: number
+          updated_at?: string
+          user_id: string
+          voice_id?: string
+        }
+        Update: {
+          created_at?: string
+          telegram_chat_id?: number
+          updated_at?: string
+          user_id?: string
+          voice_id?: string
+        }
+        Relationships: []
+      }
+      bot_processed_events: {
+        Row: {
+          created_at: string
+          event_key: string
+          id: number
+          source: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          event_key: string
+          id?: never
+          source: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          event_key?: string
+          id?: never
+          source?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       budget_entries: {
         Row: {
           actual: number
@@ -32,6 +116,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           actual?: number
           category_id: string
@@ -88,6 +173,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           icon?: string
