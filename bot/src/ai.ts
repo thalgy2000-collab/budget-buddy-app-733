@@ -33,6 +33,7 @@ export interface ExtractedTransaction {
   categoryId: string;
   categoryName: string;
   explanation: string;
+  isCreditCard?: boolean;
 }
 
 export type ExtractedExpense = ExtractedTransaction;
@@ -90,6 +91,23 @@ function isTransientError(err: any): boolean {
 
 function getCurrentMonth(now: Date = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function shiftYearMonth(yearMonth: string, deltaMonths: number): string {
+  const [yearStr, monthStr] = yearMonth.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return yearMonth;
+  const d = new Date(Date.UTC(year, month - 1 + deltaMonths, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+export function hasCreditCardHint(text?: string): boolean {
+  if (!text) return false;
+  if (/\bd[eé]bito\b/i.test(text)) return false;
+  return /(?:\bno\s+cr[eé]dito\b|\bcart[aã]o\s+de\s+cr[eé]dito\b|\bcompra\s+no\s+cr[eé]dito\b|\bcr[eé]dito\s+[àa]\s+vista\b|\bcr[eé]dito\s+parcelado\b|\bpassei\s+no\s+cr[eé]dito\b|\bfatura\s+do\s+cart[aã]o\b)/i.test(
+    text,
+  );
 }
 
 export class AiService {
@@ -211,6 +229,7 @@ export class AiService {
       categories: CategoryItem[];
       incomeCategories: CategoryItem[];
       expenseCategories: CategoryItem[];
+      forceCreditHint?: boolean;
     },
   ): ExtractedTransaction {
     const isIncome = parsed.type === 'income';
@@ -227,23 +246,30 @@ export class AiService {
     const isValidDate = /^\d{4}-\d{2}-\d{2}$/.test(parsed.date);
     const dateStr = isValidDate ? parsed.date : params.todayStr;
     const [year, month, day] = dateStr.split('-');
-    const monthStr = `${year}-${month}`;
+    const dateMonth = `${year}-${month}`;
     const derivedDisplayDate = `${day}/${month}/${year}`;
     const rawAmount = Number(parsed.amount);
     const normalizedAmount = Number.isFinite(rawAmount) ? Math.abs(rawAmount) : 0;
+
+    const isCreditCard = !isIncome && Boolean(parsed.isCreditCard || params.forceCreditHint);
+    let resolvedMonth = isValidDate && /^\d{4}-\d{2}$/.test(parsed.month) ? parsed.month : dateMonth;
+    if (isCreditCard && resolvedMonth <= dateMonth) {
+      resolvedMonth = shiftYearMonth(dateMonth, 1);
+    }
 
     return {
       type: isIncome ? 'income' : 'expense',
       title: parsed.title.trim() || (isIncome ? 'Receita' : 'Despesa'),
       amount: normalizedAmount,
       date: dateStr,
-      month: isValidDate && /^\d{4}-\d{2}$/.test(parsed.month) ? parsed.month : monthStr,
+      month: resolvedMonth,
       displayDate: isValidDate && /^\d{2}\/\d{2}\/\d{4}$/.test(parsed.displayDate)
         ? parsed.displayDate
         : derivedDisplayDate,
       categoryId: matchedCategory ? matchedCategory.id : (params.categories[0]?.id || ''),
       categoryName: matchedCategory ? matchedCategory.name : (params.categories[0]?.name || 'Geral'),
       explanation: parsed.explanation || '',
+      isCreditCard,
     };
   }
 
@@ -297,6 +323,7 @@ export class AiService {
       categories: params.categories,
       incomeCategories,
       expenseCategories,
+      forceCreditHint: hasCreditCardHint(params.textPrompt),
     });
   }
 
@@ -354,12 +381,15 @@ export class AiService {
 
     const resolvedMonth = parsed.month || currentMonth;
     const rawList = Array.isArray(parsed.transactions) ? parsed.transactions : [];
+    const singleCreditHint =
+      rawList.length === 1 && hasCreditCardHint(params.textPrompt || parsed.transcription || '');
     const normalizedAll = rawList.map((item) =>
       this.normalizeTransaction(item, {
         todayStr,
         categories: params.categories,
         incomeCategories,
         expenseCategories,
+        forceCreditHint: singleCreditHint,
       })
     );
     const transactions =

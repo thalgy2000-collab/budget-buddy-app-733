@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AiService, type AiGenerateRequest } from './ai.js';
+import { AiService, shiftYearMonth, hasCreditCardHint, type AiGenerateRequest } from './ai.js';
 import {
   PROMPT_REGISTRY,
   INTENT_JSON_SCHEMA,
@@ -429,4 +429,147 @@ test('analyzeUserMessage extracts 1 tx, multiple txs, BUDGET with ID, and QUERY 
   assert.equal(queryRes.intent, 'QUERY');
   assert.equal(queryRes.month, '2026-11');
   assert.equal(queryRes.transactions.length, 0);
+});
+
+test('shiftYearMonth and hasCreditCardHint handle year rollover and debit/pix exclusions', () => {
+  assert.equal(shiftYearMonth('2026-01', 1), '2026-02');
+  assert.equal(shiftYearMonth('2026-11', 1), '2026-12');
+  assert.equal(shiftYearMonth('2026-12', 1), '2027-01');
+
+  assert.equal(hasCreditCardHint('comprei um lanche por 20 reais no crédito'), true);
+  assert.equal(hasCreditCardHint('Compra aprovada no cartão de crédito R$ 50'), true);
+  assert.equal(hasCreditCardHint('comprei um lanche no débito'), false);
+  assert.equal(hasCreditCardHint('paguei 35 no pix'), false);
+});
+
+test('credit card expenses shift to next month without losing category or double-shifting, and never shift incomes', async () => {
+  // 1) parseExpense shifts 2026-12-27 -> 2027-01 even if model returned 2026-12
+  const creditAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () =>
+      JSON.stringify({
+        type: 'expense',
+        title: 'Lanche',
+        amount: 20,
+        date: '2026-12-27',
+        month: '2026-12',
+        displayDate: '27/12/2026',
+        categoryId: 'exp-food',
+        categoryName: 'Alimentação',
+        explanation: 'Compra de lanche no crédito.',
+        isCreditCard: true,
+      }),
+  });
+  const shifted = await creditAi.parseExpense({
+    textPrompt: 'comprei um lanche por 20 reais no crédito',
+    categories: SAMPLE_CATEGORIES,
+    fallbackDate: new Date('2026-12-27T12:00:00.000Z'),
+  });
+  assert.equal(shifted.isCreditCard, true);
+  assert.equal(shifted.date, '2026-12-27');
+  assert.equal(shifted.month, '2027-01');
+  assert.equal(shifted.categoryId, 'exp-food');
+
+  // 2) Does NOT double-shift when model already returned 2027-01
+  const alreadyShiftedAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () =>
+      JSON.stringify({
+        type: 'expense',
+        title: 'Lanche',
+        amount: 20,
+        date: '2026-12-27',
+        month: '2027-01',
+        displayDate: '27/12/2026',
+        categoryId: 'exp-food',
+        categoryName: 'Alimentação',
+        explanation: 'Compra no crédito para fatura seguinte.',
+        isCreditCard: true,
+      }),
+  });
+  const notDoubleShifted = await alreadyShiftedAi.parseExpense({
+    textPrompt: 'comprei um lanche por 20 reais no crédito',
+    categories: SAMPLE_CATEGORIES,
+    fallbackDate: new Date('2026-12-27T12:00:00.000Z'),
+  });
+  assert.equal(notDoubleShifted.month, '2027-01');
+  assert.equal(notDoubleShifted.isCreditCard, true);
+
+  // 3) Income ("crédito em conta") NEVER shifts
+  const incomeAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () =>
+      JSON.stringify({
+        type: 'income',
+        title: 'Estorno em conta',
+        amount: 50,
+        date: '2026-12-27',
+        month: '2026-12',
+        displayDate: '27/12/2026',
+        categoryId: 'inc-salary',
+        categoryName: 'Salário',
+        explanation: 'Crédito em conta recebido.',
+        isCreditCard: true,
+      }),
+  });
+  const incRes = await incomeAi.parseExpense({
+    textPrompt: 'recebi crédito em conta de 50',
+    categories: SAMPLE_CATEGORIES,
+    fallbackDate: new Date('2026-12-27T12:00:00.000Z'),
+  });
+  assert.equal(incRes.type, 'income');
+  assert.equal(incRes.isCreditCard, false);
+  assert.equal(incRes.month, '2026-12');
+
+  // 4) Mixed batch in analyzeUserMessage: Pix stays in 2026-12, Credit shifts to 2027-01
+  const mixedAi = new AiService({
+    models: ['mock-model'],
+    retryDelayMs: 0,
+    generateFn: async () =>
+      JSON.stringify({
+        intent: 'EXPENSE',
+        month: '2026-12',
+        transcription: 'almoço 35 no pix e lanche 20 no crédito',
+        transactions: [
+          {
+            type: 'expense',
+            title: 'Almoço',
+            amount: 35,
+            date: '2026-12-27',
+            month: '2026-12',
+            displayDate: '27/12/2026',
+            categoryId: 'exp-food',
+            categoryName: 'Alimentação',
+            explanation: 'Pago no Pix.',
+            isCreditCard: false,
+          },
+          {
+            type: 'expense',
+            title: 'Lanche',
+            amount: 20,
+            date: '2026-12-27',
+            month: '2026-12',
+            displayDate: '27/12/2026',
+            categoryId: 'exp-food',
+            categoryName: 'Alimentação',
+            explanation: 'Pago no crédito.',
+            isCreditCard: true,
+          },
+        ],
+      }),
+  });
+  const mixedRes = await mixedAi.analyzeUserMessage({
+    textPrompt: 'almoço 35 no pix e lanche 20 no crédito',
+    categories: SAMPLE_CATEGORIES,
+    fallbackDate: new Date('2026-12-27T12:00:00.000Z'),
+  });
+  assert.equal(mixedRes.transactions.length, 2);
+  assert.equal(mixedRes.transactions[0].isCreditCard, false);
+  assert.equal(mixedRes.transactions[0].month, '2026-12');
+  assert.equal(mixedRes.transactions[1].isCreditCard, true);
+  assert.equal(mixedRes.transactions[1].month, '2027-01');
+  assert.equal(mixedRes.transactions[1].categoryId, 'exp-food');
 });

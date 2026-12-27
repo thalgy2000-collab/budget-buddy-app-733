@@ -88,7 +88,7 @@ _Deseja registrar essa RECEITA no seu Budget Buddy?_`
 💰 *Valor:* *- ${formatCurrency(exp.amount)}*
 📅 *Data:* ${exp.displayDate}
 📆 *Mês no Orçamento:* *${monthLabel}* (${exp.month})
-📂 *Categoria sugerida:* *${exp.categoryName}*
+${exp.isCreditCard ? `💳 *Pagamento:* Crédito _(lançado na fatura do próximo mês)_\n` : ''}📂 *Categoria sugerida:* *${exp.categoryName}*
 ${exp.explanation ? `💡 _${exp.explanation}_\n` : ''}━━━━━━━━━━━━━━━━━━━━
 _Deseja registrar essa DESPESA no seu Budget Buddy?_`;
 
@@ -134,7 +134,8 @@ function buildBatchConfirmationCard(batch: PendingBatch): { text: string; keyboa
   const lines = batch.items.map((item, idx) => {
     const emoji = item.type === 'income' ? '💵' : '🧾';
     const sign = item.type === 'income' ? '+' : '-';
-    return `${idx + 1}. ${emoji} *${item.title}* — *${sign} ${formatCurrency(item.amount)}*\n   📂 ${item.categoryName} • 📅 ${item.displayDate}`;
+    const creditTag = item.isCreditCard ? ` • 💳 Crédito (${getMonthName(item.month)})` : '';
+    return `${idx + 1}. ${emoji} *${item.title}* — *${sign} ${formatCurrency(item.amount)}*\n   📂 ${item.categoryName} • 📅 ${item.displayDate}${creditTag}`;
   });
 
   const totalExpense = roundCurrency(
