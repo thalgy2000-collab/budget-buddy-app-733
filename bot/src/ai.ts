@@ -110,6 +110,22 @@ export function hasCreditCardHint(text?: string): boolean {
   );
 }
 
+export function findCreditCardCategory(expenseCategories: CategoryItem[]): CategoryItem | undefined {
+  const normalize = (s: string) =>
+    s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+  const exact = expenseCategories.find((c) => {
+    const n = normalize(c.name);
+    return n === 'credito' || n === 'cartao de credito' || n === 'cartao';
+  });
+  if (exact) return exact;
+
+  return expenseCategories.find((c) => {
+    const n = normalize(c.name);
+    return n.includes('credito') || n.includes('cartao');
+  });
+}
+
 export class AiService {
   private client: GoogleGenAI | null = null;
   private readonly apiKey?: string;
@@ -252,6 +268,12 @@ export class AiService {
     const normalizedAmount = Number.isFinite(rawAmount) ? Math.abs(rawAmount) : 0;
 
     const isCreditCard = !isIncome && Boolean(parsed.isCreditCard || params.forceCreditHint);
+    if (isCreditCard) {
+      const creditCategory = findCreditCardCategory(params.expenseCategories);
+      if (creditCategory) {
+        matchedCategory = creditCategory;
+      }
+    }
     let resolvedMonth = isValidDate && /^\d{4}-\d{2}$/.test(parsed.month) ? parsed.month : dateMonth;
     if (isCreditCard && resolvedMonth <= dateMonth) {
       resolvedMonth = shiftYearMonth(dateMonth, 1);
