@@ -348,7 +348,7 @@ REGRAS DE CLASSIFICAÇÃO:
    - Marque true SOMENTE quando for uma DESPESA paga no crédito ("no crédito", "cartão de crédito", "passei no crédito", "compra no crédito", "no cartão" referindo-se a crédito).
    - NUNCA marque true para débito, Pix, dinheiro, boleto ou receitas ("crédito em conta", "PIX creditado").
 11. REGRA DE CARTÃO DE CRÉDITO:
-   - Categoria no crédito: mantenha a categoria REAL do gasto (ex.: lanche no crédito continua em Alimentação; Uber no crédito continua em Transporte — não jogue para "Cartão de Crédito" só por ter sido pago no crédito, salvo se for pagamento da fatura em si).
+   - Categoria no crédito: quando "isCreditCard" for true, escolha OBRIGATORIAMENTE a categoria de cartão de crédito / crédito do usuário na lista de DESPESAS (ex.: "Crédito", "Cartão de Crédito" ou equivalente) e coloque o que foi comprado no campo "title" (ex.: "Lanche", "Uber", "Supermercado"), pois o "title" será salvo como sub-item dentro da categoria de crédito.
    - Mês de competência no crédito: quando "isCreditCard" for true, mantenha "date" na data real da compra, mas defina "month" para o PRÓXIMO MÊS após a data da compra (ex.: compra em 2026-12-27 → "date": "2026-12-27", "month": "2027-01"), salvo se o usuário especificar outro mês de fatura.
 
 ${PROMPT_INJECTION_DEFENSE}`;
@@ -491,7 +491,7 @@ PASSO 1 — CLASSIFIQUE "intent":
      - "explanation": explicação concisa em 1 frase.
      - "isCreditCard": true SOMENTE se for DESPESA paga no crédito ("no crédito", "cartão de crédito", "passei no crédito", "compra no crédito", "no cartão" referindo-se a crédito). NUNCA marque true para débito, Pix, dinheiro, boleto ou receitas ("crédito em conta", "PIX creditado").
      - REGRA DE CARTÃO DE CRÉDITO:
-       - Mantenha a categoria REAL do gasto (ex.: lanche no crédito continua em Alimentação; Uber no crédito continua em Transporte — não jogue para "Cartão de Crédito" só por ter sido pago no crédito, salvo se for pagamento da fatura em si).
+       - Quando "isCreditCard" for true, escolha OBRIGATORIAMENTE a categoria de cartão de crédito / crédito do usuário na lista de DESPESAS (ex.: "Crédito", "Cartão de Crédito" ou equivalente) e coloque o que foi comprado no campo "title" (ex.: "Lanche", "Uber", "Supermercado"), pois o "title" será salvo como sub-item dentro da categoria de crédito.
        - Quando "isCreditCard" for true, mantenha "date" na data real da compra, mas defina "month" para o PRÓXIMO MÊS após a data da compra (ex.: compra em 2026-12-27 → "date": "2026-12-27", "month": "2027-01"), salvo se o usuário especificar outro mês de fatura.
 3. "QUERY": O usuário está PERGUNTANDO/CONSULTANDO informações financeiras ("quanto gastei", "quanto tenho", "quanto ainda posso gastar", "qual meu saldo", "como estão meus gastos").
    - Preencha "month" (YYYY-MM citado, ou "${params.currentMonth}" se não citar) e "transcription" (texto do áudio ou mensagem).
