@@ -2,6 +2,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { config } from './config.js';
 import crypto from 'crypto';
 import type { BotStateBackend, ProcessedEventSource } from './stateStore.js';
+import { enrichMonthBudgetSummary } from './budgetAnalytics.js';
 
 export interface CategoryItem {
   id: string;
@@ -160,7 +161,7 @@ export class BudgetService implements BotStateBackend {
     title: string;
     amount: number;
     type: 'income' | 'expense';
-  }): Promise<{ success: boolean; totalMonthCategory?: number; error?: string }> {
+  }): Promise<{ success: boolean; totalMonthCategory?: number; plannedMonthCategory?: number; error?: string }> {
     const ok = await this.ensureAuthenticated();
     if (!ok || !this.userId) return { success: false, error: 'Não autenticado no Supabase' };
 
@@ -228,7 +229,11 @@ export class BudgetService implements BotStateBackend {
           }
 
           console.log(`[Supabase] Atualizado com sucesso (${month} / ${title}): +${amount} => total ${newActual}`);
-          return { success: true, totalMonthCategory: newActual };
+          return {
+            success: true,
+            totalMonthCategory: newActual,
+            plannedMonthCategory: Number(existing.planned || 0),
+          };
         } else {
           // Criar novo registro para esse mês/categoria
           const { error: insertErr } = await this.client.from('budget_entries').insert({
@@ -252,7 +257,7 @@ export class BudgetService implements BotStateBackend {
           }
 
           console.log(`[Supabase] Criado novo lançamento (${month} / ${title}): ${amount}`);
-          return { success: true, totalMonthCategory: amount };
+          return { success: true, totalMonthCategory: amount, plannedMonthCategory: 0 };
         }
       } catch (err: any) {
         console.error('[Supabase] Exceção ao salvar:', err.message);
@@ -386,10 +391,6 @@ export class BudgetService implements BotStateBackend {
 
     const incomes: any[] = [];
     const expenses: any[] = [];
-    let totalPlannedIncome = 0;
-    let totalActualIncome = 0;
-    let totalPlannedExpense = 0;
-    let totalActualExpense = 0;
 
     for (const entry of entries || []) {
       const cat = categoriesMap.get(entry.category_id);
@@ -408,29 +409,17 @@ export class BudgetService implements BotStateBackend {
 
       if (cat.type === 'income') {
         incomes.push(itemData);
-        totalPlannedIncome += itemData.planned;
-        totalActualIncome += itemData.actual;
       } else {
         expenses.push(itemData);
-        totalPlannedExpense += itemData.planned;
-        totalActualExpense += itemData.actual;
       }
     }
 
-    return {
+    return enrichMonthBudgetSummary({
       month,
       incomes,
       expenses,
-      totals: {
-        plannedIncome: totalPlannedIncome,
-        actualIncome: totalActualIncome,
-        plannedExpense: totalPlannedExpense,
-        actualExpense: totalActualExpense,
-        actualBalance: totalActualIncome - totalActualExpense,
-        plannedBalance: totalPlannedIncome - totalPlannedExpense,
-      },
       allCategories: allCategories || [],
-    };
+    });
   }
 
   // ---------------- PERSISTÊNCIA DE ESTADO DO BOT ----------------

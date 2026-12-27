@@ -9,8 +9,11 @@ import {
   BotStateStore,
   PendingTransaction,
   PendingBudget,
+  PendingBatch,
   generateActionId,
+  generateBatchId,
 } from './stateStore.js';
+import { formatBudgetAlert, roundCurrency } from './budgetAnalytics.js';
 
 validateConfig();
 
@@ -20,8 +23,34 @@ const aiService = new AiService();
 const ttsService = new TtsService();
 const stateStore = new BotStateStore();
 
-// Limpeza periódica de pendências expiradas e eventos antigos (memória + banco)
+// Cache leve em memória para o botão sob demanda "🔊 Ouvir resposta" em consultas por texto
+const recentSpeeches = new Map<string, { text: string; createdAt: number }>();
+
+async function withChatAction<T>(
+  ctx: any,
+  action: 'typing' | 'record_voice',
+  fn: () => Promise<T>,
+): Promise<T> {
+  const send = () => {
+    ctx.replyWithChatAction(action).catch(() => {});
+  };
+  send();
+  const interval = setInterval(send, 4500);
+  try {
+    return await fn();
+  } finally {
+    clearInterval(interval);
+  }
+}
+
+// Limpeza periódica de pendências expiradas, eventos antigos e áudios temporários (memória + banco)
 setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of recentSpeeches.entries()) {
+    if (now - entry.createdAt > 30 * 60 * 1000) {
+      recentSpeeches.delete(id);
+    }
+  }
   void stateStore.cleanup(userManager.getAllActiveServices());
 }, 30 * 60 * 1000);
 
@@ -59,7 +88,7 @@ _Deseja registrar essa RECEITA no seu Budget Buddy?_`
 💰 *Valor:* *- ${formatCurrency(exp.amount)}*
 📅 *Data:* ${exp.displayDate}
 📆 *Mês no Orçamento:* *${monthLabel}* (${exp.month})
-📂 *Categoria sugerida:* *${exp.categoryName}*
+${exp.isCreditCard ? `💳 *Pagamento:* Crédito _(lançado na fatura do próximo mês)_\n` : ''}📂 *Categoria sugerida:* *${exp.categoryName}*
 ${exp.explanation ? `💡 _${exp.explanation}_\n` : ''}━━━━━━━━━━━━━━━━━━━━
 _Deseja registrar essa DESPESA no seu Budget Buddy?_`;
 
@@ -101,49 +130,82 @@ function buildBudgetConfirmationCard(bud: PendingBudget): { text: string; keyboa
   return { text, keyboard };
 }
 
+function buildBatchConfirmationCard(batch: PendingBatch): { text: string; keyboard: InlineKeyboard } {
+  const lines = batch.items.map((item, idx) => {
+    const emoji = item.type === 'income' ? '💵' : '🧾';
+    const sign = item.type === 'income' ? '+' : '-';
+    const creditTag = item.isCreditCard ? ` • 💳 Crédito (${getMonthName(item.month)})` : '';
+    return `${idx + 1}. ${emoji} *${item.title}* — *${sign} ${formatCurrency(item.amount)}*\n   📂 ${item.categoryName} • 📅 ${item.displayDate}${creditTag}`;
+  });
+
+  const totalExpense = roundCurrency(
+    batch.items.filter((i) => i.type === 'expense').reduce((acc, i) => acc + i.amount, 0)
+  );
+  const totalIncome = roundCurrency(
+    batch.items.filter((i) => i.type === 'income').reduce((acc, i) => acc + i.amount, 0)
+  );
+
+  const summaryParts: string[] = [];
+  if (totalIncome > 0) summaryParts.push(`Entradas: *+ ${formatCurrency(totalIncome)}*`);
+  if (totalExpense > 0) summaryParts.push(`Saídas: *- ${formatCurrency(totalExpense)}*`);
+
+  const text =
+    `🧾 *${batch.items.length} Lançamentos Identificados:*\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `${lines.join('\n\n')}\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `${summaryParts.join(' | ')}\n` +
+    `_Deseja confirmar todos de uma vez ou revisar um por um?_`;
+
+  const keyboard = new InlineKeyboard()
+    .text(`✅ Confirmar todos (${batch.items.length} itens)`, `confirm_batch:${batch.id}`)
+    .row()
+    .text(`📋 Revisar um por um`, `split_batch:${batch.id}`)
+    .text(`❌ Cancelar todos`, `cancel_batch:${batch.id}`);
+
+  return { text, keyboard };
+}
+
 async function handleBudgetIntent(
   ctx: any,
   budgetService: BudgetService,
-  intentRes: { month?: string; transcription?: string; budgetAmount?: number; categoryHint?: string },
-  statusMsgId: number,
+  intentRes: { month?: string; transcription?: string; budgetAmount?: number; budgetCategoryId?: string; categoryHint?: string },
 ): Promise<void> {
   const amount = intentRes.budgetAmount;
   const categoryHint = intentRes.categoryHint?.toLowerCase() || '';
   const month = intentRes.month || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
 
   if (!amount || amount <= 0) {
-    await ctx.api.editMessageText(
-      ctx.chat.id,
-      statusMsgId,
+    await ctx.reply(
       `⚠️ Não consegui identificar o valor do orçamento. Tente algo como:\n_"Quero gastar 200 reais com alimentação esse mês"_`,
       { parse_mode: 'Markdown' }
-    ).catch(() => {});
+    );
     return;
   }
 
-  // Buscar a categoria mais próxima do hint
+  // Buscar a categoria por ID exato (single-pass) ou fallback fuzzy por nome
   const categories = budgetService.getCategories();
-  let matchedCategory = categories.find(
-    (c) => c.name.toLowerCase() === categoryHint
-  );
-  if (!matchedCategory) {
+  let matchedCategory = intentRes.budgetCategoryId
+    ? categories.find((c) => c.id === intentRes.budgetCategoryId)
+    : undefined;
+  if (!matchedCategory && categoryHint) {
+    matchedCategory = categories.find((c) => c.name.toLowerCase() === categoryHint);
+  }
+  if (!matchedCategory && categoryHint) {
     matchedCategory = categories.find(
       (c) => c.name.toLowerCase().includes(categoryHint) || categoryHint.includes(c.name.toLowerCase())
     );
   }
   if (!matchedCategory) {
-    // Fuzzy: pegar categorias de despesa como fallback
     const expenseCats = categories.filter((c) => c.type === 'expense');
     matchedCategory = expenseCats[0] || categories[0];
   }
 
   if (!matchedCategory) {
-    await ctx.api.editMessageText(
-      ctx.chat.id,
-      statusMsgId,
+    await ctx.reply(
       `❌ Nenhuma categoria encontrada no seu perfil. Crie categorias primeiro no app.`,
       { parse_mode: 'Markdown' }
-    ).catch(() => {});
+    );
     return;
   }
 
@@ -160,7 +222,6 @@ async function handleBudgetIntent(
   await stateStore.savePendingBudget(budgetService, pending);
 
   const card = buildBudgetConfirmationCard(pending);
-  await ctx.api.deleteMessage(ctx.chat.id, statusMsgId).catch(() => {});
   await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
 }
 
@@ -385,41 +446,36 @@ bot.on('message:photo', async (ctx) => {
   const budgetService = await getService(ctx);
   if (!budgetService) return;
 
-  const statusMsg = await ctx.reply('🔍 _Lendo comprovante com IA..._', { parse_mode: 'Markdown' });
-
   try {
-    const photos = ctx.message.photo;
-    const largestPhoto = photos[photos.length - 1];
-    const file = await ctx.api.getFile(largestPhoto.file_id);
-    const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
+    const pending = await withChatAction(ctx, 'typing', async () => {
+      const photos = ctx.message.photo;
+      const largestPhoto = photos[photos.length - 1];
+      const file = await ctx.api.getFile(largestPhoto.file_id);
+      const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
 
-    const res = await fetch(fileUrl);
-    const arrayBuffer = await res.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+      const res = await fetch(fileUrl);
+      const arrayBuffer = await res.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
 
-    const categories = budgetService.getCategories();
-    const extracted = await aiService.parseExpense({
-      mediaBuffer: buffer,
-      mimeType: 'image/jpeg',
-      textPrompt: ctx.message.caption,
-      categories,
+      const categories = budgetService.getCategories();
+      const extracted = await aiService.parseExpense({
+        mediaBuffer: buffer,
+        mimeType: 'image/jpeg',
+        textPrompt: ctx.message.caption,
+        categories,
+      });
+
+      const txId = generateActionId();
+      const tx: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
+      await stateStore.savePendingExpense(budgetService, tx);
+      return tx;
     });
 
-    const txId = generateActionId();
-    const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    await stateStore.savePendingExpense(budgetService, pending);
-
     const card = buildConfirmationCard(pending);
-    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
   } catch (err: any) {
     console.error('Erro ao processar foto:', err);
-    await ctx.api.editMessageText(
-      ctx.chat.id,
-      statusMsg.message_id,
-      `❌ *Não consegui ler o comprovante:* ${err.message}`,
-      { parse_mode: 'Markdown' }
-    ).catch(() => {});
+    await ctx.reply(`❌ *Não consegui ler o comprovante:* ${err.message}`, { parse_mode: 'Markdown' });
   }
 });
 
@@ -436,224 +492,354 @@ bot.on('message:document', async (ctx) => {
     return ctx.reply('⚠️ Por favor envie o comprovante em formato de imagem (JPG, PNG) ou PDF.');
   }
 
-  const statusMsg = await ctx.reply('📄 _Processando documento com IA..._', { parse_mode: 'Markdown' });
-
   try {
-    const file = await ctx.api.getFile(doc.file_id);
-    const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
+    const pending = await withChatAction(ctx, 'typing', async () => {
+      const file = await ctx.api.getFile(doc.file_id);
+      const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
 
-    const res = await fetch(fileUrl);
-    const arrayBuffer = await res.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+      const res = await fetch(fileUrl);
+      const arrayBuffer = await res.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
 
-    const categories = budgetService.getCategories();
-    const extracted = await aiService.parseExpense({
-      mediaBuffer: buffer,
-      mimeType: mime,
-      textPrompt: ctx.message.caption,
-      categories,
+      const categories = budgetService.getCategories();
+      const extracted = await aiService.parseExpense({
+        mediaBuffer: buffer,
+        mimeType: mime,
+        textPrompt: ctx.message.caption,
+        categories,
+      });
+
+      const txId = generateActionId();
+      const tx: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
+      await stateStore.savePendingExpense(budgetService, tx);
+      return tx;
     });
 
-    const txId = generateActionId();
-    const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    await stateStore.savePendingExpense(budgetService, pending);
-
     const card = buildConfirmationCard(pending);
-    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
     await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
   } catch (err: any) {
     console.error('Erro ao processar documento:', err);
-    await ctx.api.editMessageText(
-      ctx.chat.id,
-      statusMsg.message_id,
-      `❌ *Erro ao processar arquivo:* ${err.message}`,
-      { parse_mode: 'Markdown' }
-    ).catch(() => {});
+    await ctx.reply(`❌ *Erro ao processar arquivo:* ${err.message}`, { parse_mode: 'Markdown' });
   }
 });
 
-// 3. Áudios / Mensagens de Voz
+// 3. Áudios / Mensagens de Voz (single-pass + espelhamento de áudio)
 bot.on(['message:voice', 'message:audio'], async (ctx) => {
   if (!ctx.message) return;
   const budgetService = await getService(ctx);
   if (!budgetService) return;
 
-  const statusMsg = await ctx.reply('🎧 _Processando seu áudio..._', { parse_mode: 'Markdown' });
-
   try {
     const voice = ctx.message.voice || ctx.message.audio;
     if (!voice) return;
 
-    const file = await ctx.api.getFile(voice.file_id);
-    const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
+    const analysis = await withChatAction(ctx, 'typing', async () => {
+      const file = await ctx.api.getFile(voice.file_id);
+      const fileUrl = `https://api.telegram.org/file/bot${config.telegramToken}/${file.file_path}`;
 
-    const res = await fetch(fileUrl);
-    const arrayBuffer = await res.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+      const res = await fetch(fileUrl);
+      const arrayBuffer = await res.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
 
-    // 1. Detectar intenção (Pergunta sobre contas vs Lançamento)
-    const intentRes = await aiService.detectIntent({
-      mediaBuffer: buffer,
-      mimeType: 'audio/ogg',
+      const categories = budgetService.getCategories();
+      return aiService.analyzeUserMessage({
+        mediaBuffer: buffer,
+        mimeType: 'audio/ogg',
+        categories,
+      });
     });
 
-    if (intentRes.intent === 'QUERY') {
-      await ctx.api.editMessageText(
-        ctx.chat.id,
-        statusMsg.message_id,
-        '📊 _Consultando suas contas no Lovable..._',
-        { parse_mode: 'Markdown' }
-      ).catch(() => {});
-
-      const month = intentRes.month || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
-      const summary = await budgetService.getMonthBudgetSummary(month);
-
-      if (!summary) {
-        return ctx.api.editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          '❌ Não foi possível carregar as informações do seu orçamento.',
-          { parse_mode: 'Markdown' }
-        );
-      }
-
-      const answer = await aiService.answerFinancialQuery({
-        question: intentRes.transcription || 'Qual a situação do meu orçamento?',
-        budgetSummary: summary,
+    if (analysis.intent === 'QUERY') {
+      const answer = await withChatAction(ctx, 'typing', async () => {
+        const summary = await budgetService.getMonthBudgetSummary(analysis.month);
+        if (!summary) return null;
+        return aiService.answerFinancialQuery({
+          question: analysis.transcription || 'Qual a situação do meu orçamento?',
+          budgetSummary: summary,
+        });
       });
 
-      await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+      if (!answer) {
+        await ctx.reply('❌ Não foi possível carregar as informações do seu orçamento.', { parse_mode: 'Markdown' });
+        return;
+      }
+
       await ctx.reply(answer.fullText, { parse_mode: 'Markdown' });
 
-      // Responder com áudio falado ultra direto (1-2 frases concisas)
+      // Entrada por áudio → resposta também em áudio (espelhamento de canal)
       try {
-        const voiceId = await stateStore.getVoice(budgetService, ctx.chat.id, DEFAULT_VOICE);
-        const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText, voiceId);
-        await ctx.replyWithVoice(new InputFile(audioBuffer, 'resposta.mp3'));
+        await withChatAction(ctx, 'record_voice', async () => {
+          const voiceId = await stateStore.getVoice(budgetService, ctx.chat.id, DEFAULT_VOICE);
+          const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText, voiceId);
+          await ctx.replyWithVoice(new InputFile(audioBuffer, 'resposta.mp3'));
+        });
       } catch (ttsErr: any) {
         console.warn('[TTS] Falha ao enviar áudio falado:', ttsErr.message);
       }
       return;
     }
 
-    // Se for definição de orçamento/planejamento (via áudio):
-    if (intentRes.intent === 'BUDGET') {
-      await handleBudgetIntent(ctx, budgetService, intentRes, statusMsg.message_id);
+    if (analysis.intent === 'BUDGET') {
+      await handleBudgetIntent(ctx, budgetService, {
+        month: analysis.month,
+        transcription: analysis.transcription,
+        budgetAmount: analysis.budgetAmount,
+        budgetCategoryId: analysis.budgetCategoryId,
+        categoryHint: analysis.budgetCategoryHint,
+      });
       return;
     }
 
-    // Se for registro de gasto/receita:
-    const categories = budgetService.getCategories();
-    const extracted = await aiService.parseExpense({
-      mediaBuffer: buffer,
-      mimeType: 'audio/ogg',
-      categories,
-    });
+    if (analysis.transactions.length === 0) {
+      await ctx.reply(
+        '⚠️ Não identifiquei nenhum gasto ou receita no áudio. Tente dizer algo como: _"gastei 35 no almoço"_ ou _"uber 18 e farmácia 40"_.',
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
 
-    const txId = generateActionId();
-    const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    await stateStore.savePendingExpense(budgetService, pending);
+    if (analysis.transactions.length === 1) {
+      const txId = generateActionId();
+      const pending: PendingTransaction = {
+        ...analysis.transactions[0],
+        id: txId,
+        chatId: ctx.chat.id,
+        createdAt: Date.now(),
+      };
+      await stateStore.savePendingExpense(budgetService, pending);
+      const card = buildConfirmationCard(pending);
+      await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
+      return;
+    }
 
-    const card = buildConfirmationCard(pending);
-    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+    const batchId = generateBatchId();
+    const batch: PendingBatch = {
+      id: batchId,
+      chatId: ctx.chat.id,
+      items: analysis.transactions,
+      createdAt: Date.now(),
+    };
+    await stateStore.savePendingBatch(budgetService, batch);
+    const card = buildBatchConfirmationCard(batch);
     await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
   } catch (err: any) {
     console.error('Erro ao processar áudio:', err);
-    await ctx.api.editMessageText(
-      ctx.chat.id,
-      statusMsg.message_id,
-      `❌ *Não consegui processar o áudio:* ${err.message}`,
-      { parse_mode: 'Markdown' }
-    ).catch(() => {});
+    await ctx.reply(`❌ *Não consegui processar o áudio:* ${err.message}`, { parse_mode: 'Markdown' });
   }
 });
 
-// 4. Texto livre (Perguntas sobre contas OU Lançamentos)
+// 4. Texto livre (single-pass + resposta só em texto com botão "🔊 Ouvir resposta")
 bot.on('message:text', async (ctx) => {
   if (!ctx.message) return;
   const text = ctx.message.text.trim();
-  if (text.startsWith('/')) return; // ignora outros comandos
+  if (text.startsWith('/')) return;
 
   const budgetService = await getService(ctx);
   if (!budgetService) return;
 
-  const statusMsg = await ctx.reply('🤖 _Analisando mensagem..._', { parse_mode: 'Markdown' });
-
   try {
-    // 1. Detectar intenção (Pergunta sobre finanças vs Lançamento)
-    const intentRes = await aiService.detectIntent({ textPrompt: text });
-
-    if (intentRes.intent === 'QUERY') {
-      await ctx.api.editMessageText(
-        ctx.chat.id,
-        statusMsg.message_id,
-        '📊 _Consultando seus dados no Lovable..._',
-        { parse_mode: 'Markdown' }
-      ).catch(() => {});
-
-      const month = intentRes.month || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
-      const summary = await budgetService.getMonthBudgetSummary(month);
-
-      if (!summary) {
-        return ctx.api.editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          '❌ Não foi possível acessar suas contas no momento.',
-          { parse_mode: 'Markdown' }
-        );
-      }
-
-      const answer = await aiService.answerFinancialQuery({
-        question: text,
-        budgetSummary: summary,
+    const analysis = await withChatAction(ctx, 'typing', async () => {
+      const categories = budgetService.getCategories();
+      return aiService.analyzeUserMessage({
+        textPrompt: text,
+        categories,
       });
-
-      await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
-      await ctx.reply(answer.fullText, { parse_mode: 'Markdown' });
-
-      // Envia nota de voz falada ultra direta (sem enrolação)
-      try {
-        const voiceId = await stateStore.getVoice(budgetService, ctx.chat.id, DEFAULT_VOICE);
-        const audioBuffer = await ttsService.textToSpeechBuffer(answer.speechText, voiceId);
-        await ctx.replyWithVoice(new InputFile(audioBuffer, 'resposta.mp3'));
-      } catch (ttsErr: any) {
-        console.warn('[TTS] Falha ao enviar áudio falado:', ttsErr.message);
-      }
-      return;
-    }
-
-    // Se for definição de orçamento/planejamento:
-    if (intentRes.intent === 'BUDGET') {
-      await handleBudgetIntent(ctx, budgetService, intentRes, statusMsg.message_id);
-      return;
-    }
-
-    // Se for registro de gasto/receita:
-    const categories = budgetService.getCategories();
-    const extracted = await aiService.parseExpense({
-      textPrompt: text,
-      categories,
     });
 
-    const txId = generateActionId();
-    const pending: PendingTransaction = { ...extracted, id: txId, chatId: ctx.chat.id, createdAt: Date.now() };
-    await stateStore.savePendingExpense(budgetService, pending);
+    if (analysis.intent === 'QUERY') {
+      const answer = await withChatAction(ctx, 'typing', async () => {
+        const summary = await budgetService.getMonthBudgetSummary(analysis.month);
+        if (!summary) return null;
+        return aiService.answerFinancialQuery({
+          question: text,
+          budgetSummary: summary,
+        });
+      });
 
-    const card = buildConfirmationCard(pending);
-    await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
+      if (!answer) {
+        await ctx.reply('❌ Não foi possível acessar suas contas no momento.', { parse_mode: 'Markdown' });
+        return;
+      }
+
+      const speechId = generateActionId();
+      recentSpeeches.set(speechId, { text: answer.speechText, createdAt: Date.now() });
+      const keyboard = new InlineKeyboard().text('🔊 Ouvir resposta', `speak:${speechId}`);
+      await ctx.reply(answer.fullText, { parse_mode: 'Markdown', reply_markup: keyboard });
+      return;
+    }
+
+    if (analysis.intent === 'BUDGET') {
+      await handleBudgetIntent(ctx, budgetService, {
+        month: analysis.month,
+        transcription: analysis.transcription,
+        budgetAmount: analysis.budgetAmount,
+        budgetCategoryId: analysis.budgetCategoryId,
+        categoryHint: analysis.budgetCategoryHint,
+      });
+      return;
+    }
+
+    if (analysis.transactions.length === 0) {
+      await ctx.reply(
+        '⚠️ Não identifiquei nenhum gasto ou receita. Tente algo como: _"almoço 35"_ ou _"gastei 35 no almoço e 18 de uber"_.',
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+
+    if (analysis.transactions.length === 1) {
+      const txId = generateActionId();
+      const pending: PendingTransaction = {
+        ...analysis.transactions[0],
+        id: txId,
+        chatId: ctx.chat.id,
+        createdAt: Date.now(),
+      };
+      await stateStore.savePendingExpense(budgetService, pending);
+      const card = buildConfirmationCard(pending);
+      await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
+      return;
+    }
+
+    const batchId = generateBatchId();
+    const batch: PendingBatch = {
+      id: batchId,
+      chatId: ctx.chat.id,
+      items: analysis.transactions,
+      createdAt: Date.now(),
+    };
+    await stateStore.savePendingBatch(budgetService, batch);
+    const card = buildBatchConfirmationCard(batch);
     await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
   } catch (err: any) {
     console.error('Erro ao processar texto:', err);
-    await ctx.api.editMessageText(
-      ctx.chat.id,
-      statusMsg.message_id,
-      `❌ *Não consegui processar:* ${err.message}`,
-      { parse_mode: 'Markdown' }
-    ).catch(() => {});
+    await ctx.reply(`❌ *Não consegui processar:* ${err.message}`, { parse_mode: 'Markdown' });
   }
 });
 
 // ---------------- CALLBACKS DOS BOTÕES INTERATIVOS ----------------
+
+// OUVIR RESPOSTA EM ÁUDIO SOB DEMANDA (para consultas feitas por texto)
+bot.callbackQuery(/^speak:(.+)$/, async (ctx) => {
+  const speechId = ctx.match[1];
+  const entry = recentSpeeches.get(speechId);
+  if (!entry) {
+    return ctx.answerCallbackQuery({ text: 'Esse áudio expirou. Faça a pergunta novamente.' }).catch(() => {});
+  }
+
+  const { chatId, budgetService } = await resolveCallbackService(ctx);
+  await ctx.answerCallbackQuery({ text: 'Gerando áudio...' }).catch(() => {});
+  try {
+    await withChatAction(ctx, 'record_voice', async () => {
+      const voiceId = await stateStore.getVoice(budgetService, chatId, DEFAULT_VOICE);
+      const audioBuffer = await ttsService.textToSpeechBuffer(entry.text, voiceId);
+      await ctx.replyWithVoice(new InputFile(audioBuffer, 'resposta.mp3'));
+    });
+  } catch (ttsErr: any) {
+    console.warn('[TTS] Falha ao gerar áudio sob demanda:', ttsErr.message);
+    await ctx.reply('⚠️ Não consegui gerar o áudio agora.').catch(() => {});
+  }
+});
+
+// CONFIRMAR LOTE DE TRANSAÇÕES
+bot.callbackQuery(/^confirm_batch:(.+)$/, async (ctx) => {
+  const batchId = ctx.match[1];
+  const { budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) {
+    return ctx.answerCallbackQuery({ text: 'Sua sessão expirou. Conecte-se novamente.' }).catch(() => {});
+  }
+
+  const batch = await stateStore.getPendingBatch(budgetService, batchId);
+  if (!batch) {
+    return ctx.answerCallbackQuery({ text: 'Esse lote expirou ou já foi confirmado.' }).catch(() => {});
+  }
+
+  await ctx.answerCallbackQuery({ text: `Salvando ${batch.items.length} lançamentos...` }).catch(() => {});
+
+  const savedLines: string[] = [];
+  const failedLines: string[] = [];
+  const alertMap = new Map<string, string>();
+
+  for (const exp of batch.items) {
+    const [, m, d] = exp.date.split('-');
+    const itemTitle = `${exp.title} (${d}/${m})`;
+    const result = await budgetService.addTransaction({
+      categoryId: exp.categoryId,
+      month: exp.month,
+      title: itemTitle,
+      amount: exp.amount,
+      type: exp.type,
+    });
+    if (result.success) {
+      const sign = exp.type === 'income' ? '+' : '-';
+      const emoji = exp.type === 'income' ? '💵' : '✅';
+      savedLines.push(`${emoji} ${itemTitle} — *${sign} ${formatCurrency(exp.amount)}* (${exp.categoryName})`);
+      const alert = formatBudgetAlert({
+        type: exp.type,
+        planned: result.plannedMonthCategory,
+        actual: result.totalMonthCategory,
+        categoryName: exp.categoryName,
+      });
+      if (alert) {
+        alertMap.set(`${exp.categoryId}:${exp.month}`, alert.trim());
+      }
+    } else {
+      failedLines.push(`❌ ${itemTitle}: ${result.error}`);
+    }
+  }
+
+  await stateStore.deletePendingBatch(budgetService, batchId);
+
+  const alertsBlock = alertMap.size > 0 ? `\n${Array.from(alertMap.values()).join('\n')}` : '';
+  const failedBlock = failedLines.length > 0 ? `\n\n*Falhas:*\n${failedLines.join('\n')}` : '';
+
+  await ctx.editMessageText(
+    `✅ *${savedLines.length} de ${batch.items.length} lançamentos registrados!*\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `${savedLines.join('\n')}${failedBlock}\n━━━━━━━━━━━━━━━━━━━━${alertsBlock}\n` +
+    `_Já está sincronizado no seu painel do Lovable!_`,
+    { parse_mode: 'Markdown' }
+  ).catch(() => {});
+});
+
+// REVISAR LOTE UM POR UM
+bot.callbackQuery(/^split_batch:(.+)$/, async (ctx) => {
+  const batchId = ctx.match[1];
+  const { chatId, budgetService } = await resolveCallbackService(ctx);
+  if (!budgetService) {
+    return ctx.answerCallbackQuery({ text: 'Sua sessão expirou. Conecte-se novamente.' }).catch(() => {});
+  }
+
+  const batch = await stateStore.getPendingBatch(budgetService, batchId);
+  if (!batch) {
+    return ctx.answerCallbackQuery({ text: 'Esse lote expirou.' }).catch(() => {});
+  }
+
+  await ctx.answerCallbackQuery({ text: 'Separando itens...' }).catch(() => {});
+  await stateStore.deletePendingBatch(budgetService, batchId);
+  await ctx.editMessageText('📋 *Enviando cada item separadamente para você ajustar:*', {
+    parse_mode: 'Markdown',
+  }).catch(() => {});
+
+  for (const item of batch.items) {
+    const txId = generateActionId();
+    const pending: PendingTransaction = { ...item, id: txId, chatId, createdAt: Date.now() };
+    await stateStore.savePendingExpense(budgetService, pending);
+    const card = buildConfirmationCard(pending);
+    await ctx.reply(card.text, { reply_markup: card.keyboard, parse_mode: 'Markdown' });
+  }
+});
+
+// CANCELAR LOTE
+bot.callbackQuery(/^cancel_batch:(.+)$/, async (ctx) => {
+  const batchId = ctx.match[1];
+  const { budgetService } = await resolveCallbackService(ctx);
+  await stateStore.deletePendingBatch(budgetService, batchId);
+  await ctx.answerCallbackQuery({ text: 'Lote cancelado.' }).catch(() => {});
+  await ctx.editMessageText('❌ *Operação cancelada.* Nenhum lançamento foi salvo.', {
+    parse_mode: 'Markdown',
+  }).catch(() => {});
+});
 
 // CONFIRMAR GASTO / RECEITA
 bot.callbackQuery(/^confirm:(.+)$/, async (ctx) => {
@@ -689,6 +875,12 @@ bot.callbackQuery(/^confirm:(.+)$/, async (ctx) => {
     const totalMonth = result.totalMonthCategory
       ? `\n📊 *Total acumulado nesta categoria no mês:* ${formatCurrency(result.totalMonthCategory)}`
       : '';
+    const budgetAlert = formatBudgetAlert({
+      type: exp.type,
+      planned: result.plannedMonthCategory,
+      actual: result.totalMonthCategory,
+      categoryName: exp.categoryName,
+    });
 
     const badge = isIncome ? '💵 *Receita Registrada com Sucesso!*' : '✅ *Despesa Registrada com Sucesso!*';
     const sign = isIncome ? '+' : '-';
@@ -698,7 +890,7 @@ bot.callbackQuery(/^confirm:(.+)$/, async (ctx) => {
       `🏷️ *Item:* ${itemTitle}\n` +
       `💰 *Valor:* *${sign} ${formatCurrency(exp.amount)}*\n` +
       `📂 *Categoria:* ${exp.categoryName} (${isIncome ? 'Receita' : 'Despesa'})\n` +
-      `📆 *Mês:* ${monthLabel} (${exp.month})${totalMonth}\n━━━━━━━━━━━━━━━━━━━━\n` +
+      `📆 *Mês:* ${monthLabel} (${exp.month})${totalMonth}${budgetAlert}\n━━━━━━━━━━━━━━━━━━━━\n` +
       `_Já está sincronizado no seu painel do Lovable!_`,
       { parse_mode: 'Markdown' }
     ).catch(() => {});

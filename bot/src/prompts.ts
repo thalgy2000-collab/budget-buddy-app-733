@@ -33,6 +33,11 @@ export const PROMPT_REGISTRY = {
     version: '2.0.0',
     purpose: 'Responder consultas financeiras com texto Markdown e resumo falado curto para TTS.',
   },
+  unifiedAnalyze: {
+    id: 'finance_unified_analyze_v1',
+    version: '1.0.0',
+    purpose: 'Classificar intenção e extrair orçamento ou 1+ transações financeiras em uma única chamada.',
+  },
 } as const satisfies Record<string, PromptMeta>;
 
 const PROMPT_INJECTION_DEFENSE =
@@ -63,6 +68,7 @@ export const ExtractedTransactionResponseSchema = z.object({
   categoryId: z.string(),
   categoryName: z.string(),
   explanation: z.string().optional().default(''),
+  isCreditCard: z.boolean().optional().default(false),
 });
 export type ExtractedTransactionResponse = z.infer<typeof ExtractedTransactionResponseSchema>;
 
@@ -77,6 +83,17 @@ export const FinancialAnswerSchema = z.object({
   speechText: z.string().min(1),
 });
 export type FinancialAnswerResponse = z.infer<typeof FinancialAnswerSchema>;
+
+export const UnifiedAnalyzeResponseSchema = z.object({
+  intent: z.enum(['QUERY', 'EXPENSE', 'BUDGET']),
+  month: z.string().regex(/^\d{4}-\d{2}$/).optional().nullable(),
+  transcription: z.string().optional().nullable(),
+  budgetAmount: z.number().nonnegative().optional().nullable(),
+  budgetCategoryId: z.string().optional().nullable(),
+  budgetCategoryHint: z.string().optional().nullable(),
+  transactions: z.array(ExtractedTransactionResponseSchema).optional().nullable(),
+});
+export type UnifiedAnalyzeResponse = z.infer<typeof UnifiedAnalyzeResponseSchema>;
 
 // ---------------- JSON SCHEMAS (Structured Outputs no @google/genai) ----------------
 
@@ -151,8 +168,12 @@ export const EXTRACTED_TX_JSON_SCHEMA: Record<string, unknown> = {
       type: 'string',
       description: 'Explicação concisa em 1 frase.',
     },
+    isCreditCard: {
+      type: 'boolean',
+      description: 'true SOMENTE se for despesa paga no crédito / cartão de crédito.',
+    },
   },
-  required: ['type', 'title', 'amount', 'date', 'month', 'displayDate', 'categoryId', 'categoryName', 'explanation'],
+  required: ['type', 'title', 'amount', 'date', 'month', 'displayDate', 'categoryId', 'categoryName', 'explanation', 'isCreditCard'],
   additionalProperties: false,
 };
 
@@ -185,6 +206,45 @@ export const FINANCIAL_ANSWER_JSON_SCHEMA: Record<string, unknown> = {
     },
   },
   required: ['fullText', 'speechText'],
+  additionalProperties: false,
+};
+
+export const UNIFIED_ANALYZE_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    intent: {
+      type: 'string',
+      enum: ['QUERY', 'EXPENSE', 'BUDGET'],
+      description: 'Intenção principal da mensagem ou áudio.',
+    },
+    month: {
+      type: 'string',
+      description: 'Mês de referência no formato YYYY-MM.',
+    },
+    transcription: {
+      type: 'string',
+      description: 'Transcrição literal se for áudio, ou o texto da mensagem.',
+    },
+    budgetAmount: {
+      type: 'number',
+      minimum: 0,
+      description: 'Valor planejado somente quando intent for BUDGET.',
+    },
+    budgetCategoryId: {
+      type: 'string',
+      description: 'ID exato da categoria quando intent for BUDGET.',
+    },
+    budgetCategoryHint: {
+      type: 'string',
+      description: 'Nome aproximado da categoria quando intent for BUDGET.',
+    },
+    transactions: {
+      type: 'array',
+      description: 'Lista com TODAS as transações (1 ou mais) quando intent for EXPENSE.',
+      items: EXTRACTED_TX_JSON_SCHEMA,
+    },
+  },
+  required: ['intent', 'month'],
   additionalProperties: false,
 };
 
@@ -284,6 +344,12 @@ REGRAS DE CLASSIFICAÇÃO:
    - Se type for "expense", OBRIGATORIAMENTE escolha um ID da lista de CATEGORIAS DE DESPESAS acima.
 8. "categoryName": O nome da categoria correspondente ao ID selecionado.
 9. "explanation": Explicação concisa em 1 frase.
+10. "isCreditCard":
+   - Marque true SOMENTE quando for uma DESPESA paga no crédito ("no crédito", "cartão de crédito", "passei no crédito", "compra no crédito", "no cartão" referindo-se a crédito).
+   - NUNCA marque true para débito, Pix, dinheiro, boleto ou receitas ("crédito em conta", "PIX creditado").
+11. REGRA DE CARTÃO DE CRÉDITO:
+   - Categoria no crédito: mantenha a categoria REAL do gasto (ex.: lanche no crédito continua em Alimentação; Uber no crédito continua em Transporte — não jogue para "Cartão de Crédito" só por ter sido pago no crédito, salvo se for pagamento da fatura em si).
+   - Mês de competência no crédito: quando "isCreditCard" for true, mantenha "date" na data real da compra, mas defina "month" para o PRÓXIMO MÊS após a data da compra (ex.: compra em 2026-12-27 → "date": "2026-12-27", "month": "2027-01"), salvo se o usuário especificar outro mês de fatura.
 
 ${PROMPT_INJECTION_DEFENSE}`;
 
@@ -360,6 +426,7 @@ INSTRUÇÕES:
 - Quando o usuário perguntar "quanto ainda posso gastar com X?" ou "quanto falta de X?", calcule: planned - actual daquela categoria.
 - Quando o usuário perguntar sobre gastos de uma categoria, mostre o planejado, o realizado e o restante.
 - Quando o usuário perguntar o saldo geral, mostre receitas - despesas (tanto planejado quanto realizado).
+- Use EXATAMENTE os números já pré-calculados nos dados ("remaining", "percentUsed", "status", "totals", "topExpenses") — NÃO refaça somas ou subtrações de cabeça para evitar erros de centavos.
 - Se uma categoria não tem planejado (planned = 0), avise que não há orçamento definido para ela.
 - Produza DUAS respostas:
   1. "fullText": Resposta em texto para a tela do Telegram. Use formatação Markdown (negrito, valores em R$, tópicos com emojis se fizer sentido). Seja claro e organizado.
@@ -373,6 +440,68 @@ ${PROMPT_INJECTION_DEFENSE}`;
   const userText =
     `DADOS REAIS DO ORÇAMENTO (${monthLabel}):\n${JSON.stringify(params.budgetSummary, null, 2)}\n\n` +
     wrapUntrustedInput('pergunta_usuario', params.question);
+
+  return { systemInstruction, userText };
+}
+
+export function buildUnifiedAnalyzePrompt(params: {
+  todayStr: string;
+  currentMonth: string;
+  incomeCategories: CategoryItem[];
+  expenseCategories: CategoryItem[];
+  textPrompt?: string;
+}): BuiltPrompt {
+  const incomePrompt =
+    params.incomeCategories
+      .map((c) => `  - ID: "${c.id}" | Nome: "${c.name}"`)
+      .join('\n') || '  (Nenhuma específica)';
+
+  const expensePrompt =
+    params.expenseCategories
+      .map((c) => `  - ID: "${c.id}" | Nome: "${c.name}"`)
+      .join('\n') || '  (Nenhuma específica)';
+
+  const systemInstruction = `Você é um assistente financeiro pessoal de alta precisão e fluidez.
+Em UMA ÚNICA análise da mensagem ou áudio do usuário, classifique a intenção e extraia todos os dados estruturados necessários.
+
+Data de hoje de referência: ${params.todayStr}
+Mês atual de referência: ${params.currentMonth}
+
+CATEGORIAS DE RECEITAS (Entradas / Dinheiro que entrou):
+${incomePrompt}
+
+CATEGORIAS DE DESPESAS (Saídas / Gastos):
+${expensePrompt}
+
+PASSO 1 — CLASSIFIQUE "intent":
+1. "BUDGET": O usuário quer DEFINIR/PLANEJAR um limite ou meta de orçamento para uma categoria em um mês (futuro/intenção: "quero gastar", "meu orçamento de", "planejar", "reservar", "separar", "destinar", "meta de").
+   - Preencha "budgetAmount" (número positivo), "budgetCategoryId" (ID exato da lista acima) e "budgetCategoryHint" (nome falado pelo usuário).
+   - Deixe "transactions" vazio ou omitido.
+2. "EXPENSE": O usuário está REGISTRANDO uma ou mais transações JÁ REALIZADAS (passado/presente: "gastei", "paguei", "comprei", "almocei", "recebi", "entrou", "uber 20", "salário 3000").
+   - IMPORTANTE: Se o usuário mencionar MAIS DE UMA transação na mesma frase ou áudio (ex: "gastei 35 no almoço, 18 de uber e 60 na farmácia"), extraia TODAS elas como itens separados no array "transactions"!
+   - Para cada item em "transactions":
+     - "type": "income" (recebeu, ganhou, entrou, salário, vendeu) ou "expense" (gastou, pagou, comprou).
+     - "title": descrição curta ou estabelecimento.
+     - "amount": número positivo (float). Nunca negativo.
+     - "date": "YYYY-MM-DD" (use "${params.todayStr}" se não mencionar data; calcule se disser "ontem").
+     - "month": "YYYY-MM" derivado da data.
+     - "displayDate": "DD/MM/AAAA".
+     - "categoryId": OBRIGATORIAMENTE um ID da lista correspondente ao "type" (receita → RECEITAS; despesa → DESPESAS).
+     - "categoryName": nome correspondente ao categoryId.
+     - "explanation": explicação concisa em 1 frase.
+     - "isCreditCard": true SOMENTE se for DESPESA paga no crédito ("no crédito", "cartão de crédito", "passei no crédito", "compra no crédito", "no cartão" referindo-se a crédito). NUNCA marque true para débito, Pix, dinheiro, boleto ou receitas ("crédito em conta", "PIX creditado").
+     - REGRA DE CARTÃO DE CRÉDITO:
+       - Mantenha a categoria REAL do gasto (ex.: lanche no crédito continua em Alimentação; Uber no crédito continua em Transporte — não jogue para "Cartão de Crédito" só por ter sido pago no crédito, salvo se for pagamento da fatura em si).
+       - Quando "isCreditCard" for true, mantenha "date" na data real da compra, mas defina "month" para o PRÓXIMO MÊS após a data da compra (ex.: compra em 2026-12-27 → "date": "2026-12-27", "month": "2027-01"), salvo se o usuário especificar outro mês de fatura.
+3. "QUERY": O usuário está PERGUNTANDO/CONSULTANDO informações financeiras ("quanto gastei", "quanto tenho", "quanto ainda posso gastar", "qual meu saldo", "como estão meus gastos").
+   - Preencha "month" (YYYY-MM citado, ou "${params.currentMonth}" se não citar) e "transcription" (texto do áudio ou mensagem).
+   - Deixe "transactions" vazio ou omitido.
+
+${PROMPT_INJECTION_DEFENSE}`;
+
+  const userText = params.textPrompt
+    ? wrapUntrustedInput('mensagem_usuario', params.textPrompt)
+    : undefined;
 
   return { systemInstruction, userText };
 }

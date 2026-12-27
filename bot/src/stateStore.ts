@@ -17,6 +17,13 @@ export interface PendingBudget {
   createdAt: number;
 }
 
+export interface PendingBatch {
+  id: string;
+  chatId: number;
+  items: ExtractedExpense[];
+  createdAt: number;
+}
+
 export type ProcessedEventSource = 'email' | 'notification';
 
 export interface BotStateBackend {
@@ -65,6 +72,10 @@ export function generateActionId(): string {
   return crypto.randomBytes(4).toString('hex');
 }
 
+export function generateBatchId(): string {
+  return `b_${generateActionId()}`;
+}
+
 export function hashNotificationEvent(app: string, title: string, text: string): string {
   return crypto
     .createHash('sha256')
@@ -74,6 +85,7 @@ export function hashNotificationEvent(app: string, title: string, text: string):
 
 export class BotStateStore {
   private pendingExpenses = new Map<string, PendingTransaction>();
+  private pendingBatches = new Map<string, PendingBatch>();
   private pendingBudgets = new Map<string, PendingBudget>();
   private processedEmails = new Map<string, number>();
   private recentNotifications = new Map<string, number>();
@@ -134,13 +146,17 @@ export class BotStateStore {
         return null;
       }
 
-      const payload = row.payload as unknown as PendingTransaction;
-      const createdAtMs = typeof payload.createdAt === 'number'
-        ? payload.createdAt
+      const payload = row.payload as Record<string, unknown>;
+      if (payload?.__kind === 'batch') {
+        return null;
+      }
+      const typedPayload = payload as unknown as PendingTransaction;
+      const createdAtMs = typeof typedPayload.createdAt === 'number'
+        ? typedPayload.createdAt
         : (Date.parse(row.createdAt) || now);
 
       const hydrated: PendingTransaction = {
-        ...payload,
+        ...typedPayload,
         id: row.id,
         chatId: row.chatId,
         createdAt: createdAtMs,
@@ -161,6 +177,97 @@ export class BotStateStore {
       await backend.deletePendingAction(id);
     } catch (err: any) {
       console.warn('[StateStore] Falha ao excluir despesa pendente do banco:', err?.message || err);
+    }
+  }
+
+  // ---------------- PENDING BATCHES (múltiplas transações na mesma msg/áudio) ----------------
+
+  async savePendingBatch(backend: BotStateBackend | null, batch: PendingBatch): Promise<void> {
+    this.pendingBatches.set(batch.id, {
+      ...batch,
+      items: batch.items.map((item) => ({ ...item })),
+    });
+    if (!backend) return;
+
+    const expiresAt = new Date(batch.createdAt + PENDING_TTL_MS).toISOString();
+    try {
+      await backend.upsertPendingAction({
+        id: batch.id,
+        chatId: batch.chatId,
+        actionType: 'expense',
+        payload: {
+          ...batch,
+          items: batch.items.map((item) => ({ ...item })),
+          __kind: 'batch',
+        } as unknown as Record<string, unknown>,
+        expiresAt,
+      });
+    } catch (err: any) {
+      console.warn('[StateStore] Falha ao persistir lote pendente (mantido em memória):', err?.message || err);
+    }
+  }
+
+  async getPendingBatch(backend: BotStateBackend | null, id: string): Promise<PendingBatch | null> {
+    const now = this.nowFn();
+    const cached = this.pendingBatches.get(id);
+    if (cached) {
+      if (now - cached.createdAt < PENDING_TTL_MS) {
+        return cached;
+      }
+      this.pendingBatches.delete(id);
+      if (backend) {
+        try {
+          await backend.deletePendingAction(id);
+        } catch (err: any) {
+          console.warn('[StateStore] Falha ao remover lote expirado:', err?.message || err);
+        }
+      }
+      return null;
+    }
+
+    if (!backend) return null;
+
+    try {
+      const row = await backend.getPendingAction({ id, actionType: 'expense' });
+      if (!row) return null;
+
+      const expiresMs = Date.parse(row.expiresAt);
+      if (!Number.isNaN(expiresMs) && expiresMs <= now) {
+        await backend.deletePendingAction(id).catch(() => {});
+        return null;
+      }
+
+      const payload = row.payload as Record<string, unknown>;
+      if (payload?.__kind !== 'batch' || !Array.isArray(payload.items)) {
+        return null;
+      }
+
+      const createdAtMs = typeof payload.createdAt === 'number'
+        ? payload.createdAt
+        : (Date.parse(row.createdAt) || now);
+
+      const hydrated: PendingBatch = {
+        id: row.id,
+        chatId: row.chatId,
+        items: payload.items as ExtractedExpense[],
+        createdAt: createdAtMs,
+      };
+      this.pendingBatches.set(id, hydrated);
+      return hydrated;
+    } catch (err: any) {
+      console.warn('[StateStore] Falha ao buscar lote pendente no banco:', err?.message || err);
+      return null;
+    }
+  }
+
+  async deletePendingBatch(backend: BotStateBackend | null, id: string): Promise<void> {
+    this.pendingBatches.delete(id);
+    if (!backend) return;
+
+    try {
+      await backend.deletePendingAction(id);
+    } catch (err: any) {
+      console.warn('[StateStore] Falha ao excluir lote pendente do banco:', err?.message || err);
     }
   }
 
@@ -379,6 +486,11 @@ export class BotStateStore {
     for (const [id, exp] of this.pendingExpenses.entries()) {
       if (now - exp.createdAt >= PENDING_TTL_MS) {
         this.pendingExpenses.delete(id);
+      }
+    }
+    for (const [id, batch] of this.pendingBatches.entries()) {
+      if (now - batch.createdAt >= PENDING_TTL_MS) {
+        this.pendingBatches.delete(id);
       }
     }
     for (const [id, bud] of this.pendingBudgets.entries()) {
